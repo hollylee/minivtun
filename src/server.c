@@ -1609,8 +1609,8 @@ int run_server(int tunfd, const char *loc_addr_pair)
                  if ( entry->refs > 0 && FD_ISSET(entry->client_fd, &rset) ) {
 #if DEBUG
                     fprintf(stderr, "accepted client fd %d ready to read\n", entry->client_fd);
-#endif                    
                     int client_fd = entry->client_fd;
+#endif                    
                     rc = network_receiving(tunfd, entry->client_fd, entry); 
                     if ( rc < 0 ) {
 #if DEBUG

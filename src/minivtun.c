@@ -476,12 +476,20 @@ int main(int argc, char *argv[])
 
 #if defined(__APPLE_NETWORK_EXTENSION__) || defined(__ANDROID_VPN_SERVICE__)
 
-void set_config_params(const char * crypto_key, bool use_tcp)
+// Only one of local_tun_ip and local_tun_ip6 can be INADDR_ANY / in6addr_any.
+void set_config_params(const char * crypto_key, const struct in_addr * local_tun_ip, 
+                       const struct in6_addr * local_tun_ip6, bool use_tcp)
 {
+     // NULL or "" means empty password
+     if ( config.crypto_passwd != NULL && config.crypto_passwd[0] != 0 )
+        free(config.crypto_passwd);
+
      config.crypto_passwd = strdup(crypto_key);
 	 fill_with_string_md5sum(config.crypto_passwd, config.crypto_key, CRYPTO_MAX_KEY_SIZE);
      config.crypto_type = get_crypto_type(CRYPTO_DEFAULT_ALGORITHM);
      config.use_tcp = use_tcp;
+     config.local_tun_in = *local_tun_ip;
+     config.local_tun_in6 = *local_tun_ip6;
 }
 
 #endif // __APPLE_NETWORK_EXTENSION__

@@ -19,7 +19,7 @@ struct minivtun_config {
 	unsigned keepalive_timeo;
 	char devname[40];
 	unsigned tun_mtu;
-	const char *crypto_passwd;
+	char *crypto_passwd;
 	const char *pid_file;
 	bool in_background;
 	bool wait_dns;
@@ -142,7 +142,8 @@ void _tunnel_data_handler(void * data_buffer, size_t data_len, uint16_t proto, v
 
 void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_data_len);
 
-void set_config_params(const char * crypto_key, bool use_tcp);
+void set_config_params(const char * crypto_key, const struct in_addr * local_tun_ip,
+                       const struct in6_addr * local_tun_ip6, bool use_tcp);
 
 
 #endif /* __MINIVTUN_H */

@@ -46,7 +46,12 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 	// out_dlen = (size_t)rc;
 	// out_dlen = data_len;
 	// netmsg_to_local(read_buffer, &out_data, &out_dlen);
-	netmsg_to_local(enabled_encryption(), config.crypto_key, config.crypto_type, 
+
+    // Check data size
+    if ( data_len < CRYPTO_MAX_KEY_SIZE )
+       return 0;
+
+	netmsg_to_local(enabled_encryption(), config.crypto_key, config.crypto_type,
                     data_buffer, data_buffer_len, data_len, out_data, out_buffer_len, &out_dlen);
 	nmsg = out_data;
 
@@ -63,7 +68,7 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 	switch (nmsg->hdr.opcode) {
 
 	case MINIVTUN_MSG_KEEPALIVE:
-		break;
+		return nmsg;
 
 	case MINIVTUN_MSG_IPDATA:
 		if (nmsg->ipdata.proto == htons(ETH_P_IP)) {
@@ -363,7 +368,7 @@ static int network_receiving(int tunfd, int sockfd)
 	   dump_nmsg(nmsg);
 #endif	
 
-    if ( nmsg != 0 ) {
+    if ( nmsg != 0 && nmsg->hdr.opcode != MINIVTUN_MSG_KEEPALIVE ) {
   	    iov[0].iov_base = &pi;
         iov[0].iov_len = sizeof(pi);
     	iov[1].iov_base = (char *)nmsg + MINIVTUN_MSG_IPDATA_OFFSET;
@@ -610,7 +615,7 @@ void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_len)
 }
 
 
-#if !defined(__APPLE_NETWORK_EXTENSION__) && !defined(__ANDROID_VPN_SERVICES__)
+#if !defined(__APPLE_NETWORK_EXTENSION__) && !defined(__ANDROID_VPN_SERVICE__)
 
 // Send keep-alive packet out
 static int peer_keepalive(int sockfd)
