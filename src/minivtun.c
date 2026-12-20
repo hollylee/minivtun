@@ -275,6 +275,8 @@ int main(int argc, char *argv[])
 			break;
 		case 'm':
 			config.tun_mtu = (unsigned)strtoul(optarg, NULL, 10);
+            if ( config.tun_mtu > NM_PI_BUFFER_SIZE - MINIVTUN_MSG_IPDATA_OFFSET - CRYPTO_MAX_KEY_SIZE )
+               config.tun_mtu = NM_PI_BUFFER_SIZE - MINIVTUN_MSG_IPDATA_OFFSET - CRYPTO_MAX_KEY_SIZE;
 			break;
 		case 'k':
 			config.keepalive_timeo = (unsigned)strtoul(optarg, NULL, 10);
@@ -417,7 +419,8 @@ int main(int argc, char *argv[])
 
         size_t copy_len = min_of(sp - tun_ip6_config, sizeof(s_lip));
 		strncpy(s_lip, tun_ip6_config, copy_len);
-		s_lip[sizeof(s_lip) - 1] = '\0';
+		s_lip[copy_len] = '\0';
+        
 		sp++;
 		strncpy(s_pfx, sp, sizeof(s_pfx));
 		s_pfx[sizeof(s_pfx) - 1] = '\0';
