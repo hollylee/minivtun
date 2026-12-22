@@ -107,46 +107,27 @@ static struct in_addr *vt_route_lookup(const struct in_addr *addr)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=- */
 
-struct tcp_client {
-    
-    struct list_head list; // The link in the list
+// ra means real addr. Real address means the address of the client transport
+struct ra_entry {
 
+	struct list_head list; // link inside the ra_set_hbase hash table entry.
+	struct sockaddr_inx real_addr; // The real address of the client
+	time_t last_recv; // Also used this field to store accepted time in accepted only list.
+	time_t last_xmit; // Also set to the accepted time in accepted only list.
+    int refs; // Maintains the reference count of current usage. ra_get_or_create will increase it and ra_put_no_free will decrease it
+
+    // TCP transport only
+    bool accepted_only;
     int client_fd; // >= 0 tcp. -1 udp
+    bool is_tcp; // client_fd may be closed and set to -1. but we may still need to distinguish tcp and udp. assigned in ra_entry creation
     uint8_t tcp_read_buffer[NM_PI_BUFFER_SIZE];
     size_t tcp_read_buffer_len;
     uint32_t tcp_msg_len; // == 0 if we should read msg_len, otherwise we already have it
 
     // Field for nonblocking writing.
     struct list_head tcp_write_list;
-
 };
 
-// ra means real addr. Real address means the address of the client transport
-struct ra_entry {
-
-	struct list_head list; // link inside the ra_set_hbase hash table entry.
-
-	struct sockaddr_inx real_addr; // The real address of the client
-
-	time_t last_recv; // Also used this field to store accepted time in accepted only list.
-	time_t last_xmit; // Also set to the accepted time in accepted only list.
-
-    int refs; // Maintains the reference count of current usage. ra_get_or_create will increase it and ra_put_no_free will decrease it
-
-    bool is_tcp; // client_fd may be closed and set to -1. but we may still need to distinguish tcp and udp. assigned in ra_entry creation
-
-    bool accepted_only; // in tcp accept state. will be linked into ra_entries_accepted_only list. 
-                        // BTW, the accepted_only entry has one tcp_connection only.
-
-    // Connections from this client. We need multiple tcp connnection to make the transfer concurrently, thus improving the
-    // performance when TCP is used.
-    struct list_head tcp_connection_list_head;
-    size_t tcp_connection_count;
-    struct tcp_client * tcp_current_conn;
-
-};
-
-// The elements in tcpclient.tcp_write_list list.
 struct tcp_write_buffer {
     uint8_t * buffer;
     size_t buffer_len;
@@ -154,7 +135,6 @@ struct tcp_write_buffer {
     struct list_head list;
 };
 
-// ------------------------------------------------------------------
 
 /* Hash table for dedicated clients (real addresses). */
 #define RA_SET_HASH_SIZE  (1 << 3)
@@ -170,12 +150,10 @@ static struct list_head ra_entries_accepted_only; // list of ra_entry
 static unsigned ra_entries_accepted_only_len = 0;
 
 // Prototype 
-// static void close_tcp_client(struct ra_entry * re);
-// static void clear_tcp_write_list(struct ra_entry * entry);
+static void close_tcp_client(struct ra_entry * re);
+static void clear_tcp_write_list(struct ra_entry * entry);
 
 // #define RA_ENTRY_LIST_HEAD(_raddr_, _base_)  &((_base_)[real_addr_hash(_raddr_) & (RA_SET_HASH_SIZE - 1)])
-
-// -----------------------------------------------------------------------------
 
 static inline uint32_t real_addr_hash(const struct sockaddr_inx *sa, bool is_tcp)
 {
@@ -197,74 +175,25 @@ static inline uint32_t real_addr_hash(const struct sockaddr_inx *sa, bool is_tcp
     return jhash_2words(hash, is_tcp ? 1 : 0, hash_initval);
 }
 
-// -- tcp_client -----------------------------------------------------------------
-
-
-// Get current selected tcp connection. 
-//
-// Use round robin over all live connections.
-struct tcp_client * ra_entry_get_current_tcp_connection_for_write(struct ra_entry * re)
-{
-    assert(re->is_tcp);
-
-    // Verify current connection
-    if ( re->tcp_current_conn == NULL )
-       return NULL;
-
-    // Advance to next
-    struct tcp_client * pCurrent = re->tcp_current_conn;
-
-    if ( pCurrent->list.next == &(re->tcp_connection_list_head) )
-       re->tcp_current_conn = re->tcp_connection_list_head.next;
-    else
-       re->tcp_current_conn = pCurrent->list.next;       
-
-    return pCurrent;
-}
-
-// Get tcp connection from specified entry by specified fd
-struct tcp_client * ra_entry_get_tcp_connection_by_fd(struct ra_entry * re, int fd)
-{
-    assert(re->is_tcp);
-
-    struct tcp_client * client = NULL;
-    list_for_each_entry(client, &(re->tcp_connection_list_head), list) {
-        if ( client->client_fd == fd )
-           return client;
-    }
-
-    return NULL;
-}
-
-// -------------------------------------------------------------------------------
 
 
 static struct ra_entry * ra_create_accepted_only(const struct sockaddr_inx * sa, int client_fd)
 {
     struct ra_entry * re = NULL;
 
-	if ((re = malloc(sizeof(*re) + sizeof(struct tcp_client))) == NULL) {
+	if ((re = malloc(sizeof(*re))) == NULL) {
 		fprintf(stderr, "*** [%s] malloc(): %s.\n", __FUNCTION__, strerror(errno));
 		return NULL;
 	}
-
-    INIT_LIST_HEAD(&(re->tcp_connection_list_head));
-    re->tcp_connection_count = 0;
-
-    struct tcp_client * client = (struct tcp_client *)(re + 1);
-    client->client_fd = client_fd;
-    client->tcp_read_buffer_len = 0;
-    client->tcp_msg_len = 0;
-    INIT_LIST_HEAD(&(client->tcp_write_list));
-
-    list_add_tail(client, &(re->tcp_connection_list_head));
-    re->tcp_current_conn = client;
-    re->tcp_connection_count = 1;
 
 	re->real_addr = *sa;
 	re->refs = 1;
     re->accepted_only = true;
     re->is_tcp = true;
+    re->client_fd = client_fd;
+    re->tcp_read_buffer_len = 0;
+    re->tcp_msg_len = 0;
+    INIT_LIST_HEAD(&(re->tcp_write_list));
 
     // Set to the create time.
     re->last_recv = re->last_xmit = time(NULL);
@@ -272,7 +201,6 @@ static struct ra_entry * ra_create_accepted_only(const struct sockaddr_inx * sa,
 	list_add_tail(&re->list, &ra_entries_accepted_only);
 	ra_entries_accepted_only_len++;
 
-    // print
     char s_real_addr[INET6_ADDRSTRLEN + 1] = { 0 };
 	inet_ntop(re->real_addr.sa.sa_family, addr_of_sockaddr(&re->real_addr),
 			  s_real_addr, sizeof(s_real_addr));
@@ -291,40 +219,30 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
 
     // Got existing entry
 	list_for_each_entry (re, chain, list) {
-
 		if (is_sockaddr_equal(&re->real_addr, sa) && bool_equal(re->is_tcp, is_tcp)) {
 
             // TCP only
             if ( re->is_tcp ) {
-
-               // The enrty can be 1) already have this client_fd - continue using it 
-               // 2) didn't have this client_fd but have other live connections
-               // 3) idle and not recycled.
-
-               // Check existense
-               struct tcp_client * client = NULL;
-               list_for_each_entry(client, &(re->tcp_connection_list_head), list) {                    
-                    // Already have this 
-                    if ( client->client_fd == client_fd )
-                       return re;
-               }  
-
-               // Idle or having other live connections. Create a new tcp_client and link it in
-               client = (struct tcp_client *)malloc(sizeof(struct tcp_client));
-               if ( client == NULL ) { // If failed.
-                  fprintf(stderr, "Failed to allocate a new tcp_client connection\n");
-                  return NULL;
+               // in using.
+               if ( re->client_fd >= 0 ) {
+                  // A new client_fd? It means the same client might re-connect to us. Clean the old connectio
+                  // and replace by new client_fd. Note tun_clients didn't need to change since it is a same client.
+                  if ( re->client_fd != client_fd ) {
+                     close_tcp_client(re);
+                     re->client_fd = client_fd;
+                     re->tcp_read_buffer_len = 0;
+                     re->tcp_msg_len = 0;
+                     clear_tcp_write_list(re);
+                  }
+                  // Same client_fd, fallthrough to re->refs++
                }
-
-               // Set it
-               client->client_fd = client_fd;
-               client->tcp_msg_len = 0;
-               client->tcp_read_buffer_len = 0;
-               INIT_LIST_HEAD(&(client->tcp_write_list));
-
-               // Link it in
-               list_add_tail(client, &(re->tcp_connection_list_head));
-
+               // Idle and not recycled yet. Reuse it
+               else {
+                  re->client_fd = client_fd;
+                  re->tcp_msg_len = 0;
+                  re->tcp_read_buffer_len = 0;
+                  clear_tcp_write_list(re);
+               }
             }
 
 			re->refs++;
@@ -332,7 +250,7 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
 		}
 	}
 
-    // No equal real addr, create a new entry
+    // Create new
 	if ((re = malloc(sizeof(*re))) == NULL) {
 		fprintf(stderr, "*** [%s] malloc(): %s.\n", __FUNCTION__,
 				strerror(errno));
@@ -343,20 +261,12 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
 	re->refs = 1;
 
     re->accepted_only = false;
+    re->client_fd = client_fd;
     re->is_tcp = is_tcp;
-    INIT_LIST_HEAD(&(re->tcp_connection_list_head));
+    re->tcp_read_buffer_len = 0;
+    re->tcp_msg_len = 0;
 
-    if ( is_tcp ) {
-        struct tcp_client * client = (struct tcp_client *)malloc(sizeof(struct tcp_client));
-        if ( client != NULL ) {
-           client->client_fd = client_fd;
-           client->tcp_read_buffer_len = 0;
-           client->tcp_msg_len = 0;
-           INIT_LIST_HEAD(&(client->tcp_write_list));
-
-           list_add_tail(client, &(re->tcp_connection_list_head));
-        }           
-    }
+    INIT_LIST_HEAD(&(re->tcp_write_list));
 
     // Set to the create time.
     re->last_recv = re->last_xmit = time(NULL);
@@ -371,25 +281,20 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
 	return re;
 }
 
-// 
 static inline void ra_put_no_free(struct ra_entry *re)
 {
     assert(re != NULL);
 	assert(re->refs > 0);
-    assert(re->tcp_connection_count == 0);
 	re->refs--;
 }
 
-// Release one accepted only entry
 static inline void ra_entry_release_accepted_only(struct ra_entry *re)
 {
 	char s_real_addr[50];
 
     assert(re != NULL);
     assert(re->accepted_only);
-    assert(re->tcp_connection_count == 0);
 
-    // Release tcp_connection list before decrease ref count.
     ra_put_no_free(re);
 
 	list_del(&re->list);
@@ -397,6 +302,13 @@ static inline void ra_entry_release_accepted_only(struct ra_entry *re)
 
 	inet_ntop(re->real_addr.sa.sa_family, addr_of_sockaddr(&re->real_addr), s_real_addr, sizeof(s_real_addr));
 	printf("Released client [%s:%u] from accepted only. clients: %u\n", s_real_addr, ntohs(port_of_sockaddr(&re->real_addr)), ra_set_len);
+
+    // Clean write list
+    while ( !list_empty(&(re->tcp_write_list)) ) {
+        struct tcp_write_buffer * write_buffer = list_first_entry(&(re->tcp_write_list), struct tcp_write_buffer, list);
+        list_del(&(write_buffer->list));
+        free(write_buffer);
+    }
 
 	free(re);
 }
@@ -407,6 +319,7 @@ static inline void ra_entry_release(struct ra_entry *re)
 
     assert(re != NULL);
 	assert(re->refs == 0);
+    assert(re->client_fd < 0);
 
 	list_del(&re->list);
 	ra_set_len--;
@@ -415,6 +328,13 @@ static inline void ra_entry_release(struct ra_entry *re)
 			  s_real_addr, sizeof(s_real_addr));
 	printf("Recycled client [%s:%u]. %s. clients: %u\n", s_real_addr, ntohs(port_of_sockaddr(&re->real_addr)), 
         re->is_tcp ? "tcp" : "udp", ra_set_len);
+
+    // Clean write list
+    while ( !list_empty(&(re->tcp_write_list)) ) {
+        struct tcp_write_buffer * write_buffer = list_first_entry(&(re->tcp_write_list), struct tcp_write_buffer, list);
+        list_del(&(write_buffer->list));
+        free(write_buffer);
+    }
 
 	free(re);
 }
@@ -654,45 +574,23 @@ static struct tun_client *tun_client_get_or_create(
 	return ce;
 }
 
-// Close one tcp connection of one entry.
 static
-void close_entry_tcp_client(struct ra_entry * re, struct tcp_client * client)
+void close_tcp_client(struct ra_entry * re)
 {
-     assert(client->client_fd >= 0 && re->is_tcp);
-     close(client->client_fd);
-
-     // Clean write list
-     while ( !list_empty(&(client->tcp_write_list)) ) {
-        struct tcp_write_buffer * write_buffer = list_first_entry(&(client->tcp_write_list), struct tcp_write_buffer, list);
-        list_del(&(write_buffer->list));
-        free(write_buffer);
-     }
-
-     // unlink and free
-     list_del(&(client->list));
-     free(client);
-
-     re->tcp_connection_count--;
+     assert(re->client_fd >= 0 && re->is_tcp);
+     close(re->client_fd);
+     re->client_fd = -1;
 }
 
 static
-void close_and_clear_tcp_entry(struct ra_entry * re)
+void close_and_clear_tcp_client(struct ra_entry * entry)
 {
-     assert(re->is_tcp);
+     close_tcp_client(entry);
 
-     // Close all tcp connections
-     struct tcp_client * client = NULL, * n = NULL;
-     list_for_each_entry_safe(client, n, &(re->tcp_connection_list_head), list) {
-         close_entry_tcp_client(re, client);
-     }
-
-     assert(re->tcp_connection_count == 0);
-
-     //
-     if ( re->accepted_only )
-        ra_entry_release_accepted_only(re);
+     if ( entry->accepted_only )
+        ra_entry_release_accepted_only(entry);
      else
-        tun_client_release_for_re(re);
+        tun_client_release_for_re(entry);
 }
 
 // Write data to a nonblocking tcp fd.
@@ -701,13 +599,13 @@ void close_and_clear_tcp_entry(struct ra_entry * re)
 // Return 0 if nothing occur
 // Return >0 means bytes written
 static 
-int write_queued_tcp_data_nonblocking(int fd, struct tcp_client * client)
+int write_queued_tcp_data_nonblocking(int fd, struct ra_entry * entry)
 {
     // Pick a buffer from queue
-    if ( list_empty(&(client->tcp_write_list)) )
+    if ( list_empty(&(entry->tcp_write_list)) )
        return 0;
 
-    struct tcp_write_buffer * write_buffer = list_first_entry(&(client->tcp_write_list), struct tcp_write_buffer, list);
+    struct tcp_write_buffer * write_buffer = list_first_entry(&(entry->tcp_write_list), struct tcp_write_buffer, list);
     assert(write_buffer->offset < write_buffer->buffer_len);
 
     ssize_t written_size = 0;
@@ -745,8 +643,7 @@ int write_queued_tcp_data_nonblocking(int fd, struct tcp_client * client)
 
 // Queue data into writing queue. -1 if allocation error.
 static
-// int queue_tcp_write_data(struct ra_entry * entry, void * buffer, size_t buffer_len)
-int queue_tcp_write_data(struct tcp_client * client, void * buffer, size_t buffer_len)
+int queue_tcp_write_data(struct ra_entry * entry, void * buffer, size_t buffer_len)
 {
      // Allocate a tcp_write_buffer struct and the buffer inside
      struct tcp_write_buffer * write_buffer = 
@@ -766,16 +663,15 @@ int queue_tcp_write_data(struct tcp_client * client, void * buffer, size_t buffe
     write_buffer->offset = 0;
 
     // link into the list in entry
-    list_add_tail(&(write_buffer->list), &(client->tcp_write_list));
+    list_add_tail(&(write_buffer->list), &(entry->tcp_write_list));
     return 0;
 }
 
 // Clear the write list for an entry
-// static void clear_tcp_write_list(struct ra_entry * entry)
-static void clear_tcp_client_write_list(struct tcp_client * client)
+static void clear_tcp_write_list(struct ra_entry * entry)
 {
-    while ( !list_empty(&(client->tcp_write_list)) ) {
-        struct tcp_write_buffer * write_buffer = list_first_entry(&(client->tcp_write_list), struct tcp_write_buffer, list);
+    while ( !list_empty(&(entry->tcp_write_list)) ) {
+        struct tcp_write_buffer * write_buffer = list_first_entry(&(entry->tcp_write_list), struct tcp_write_buffer, list);
 
         list_del(&(write_buffer->list));
         free(write_buffer);
@@ -810,14 +706,23 @@ static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
 
     if ( re->is_tcp ) { // Exclude recycled 
 
-        // Pick one connection
-        struct tcp_client * client = ra_entry_pick_one_valid_tcp_connection(re);
-
-        if ( client->client_fd >= 0 ) {
-
+        if ( re->client_fd >= 0 ) {
+/*
+            uint32_t msg_len = htonl(out_len);
+            
+            struct iovec iov[2];
+            iov[0].iov_base = &msg_len;
+            iov[0].iov_len = sizeof(uint32_t);
+            iov[1].iov_base = out_msg;
+            iov[1].iov_len = out_len;
+            rc = writev(re->client_fd, iov, sizeof(iov) / sizeof(struct iovec));
+#if DEBUG
+            printf("ra_entry_keepalive write %zu to tcp fd %d\n", out_len, re->client_fd);
+#endif
+*/            
             queue_tcp_write_data(re, out_msg, out_len);
 #if DEBUG
-            printf("ra_entry_keepalive queue %zu to tcp fd %d for writing.\n", out_len, tcp_client->client_fd);
+            printf("ra_entry_keepalive queue %zu to tcp fd %d for writing.\n", out_len, re->client_fd);
 #endif
         }
 
@@ -840,8 +745,6 @@ static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
 	return rc;
 }
 
-// Walk virtual address list and real address list in idle time. It is called
-// once per select() loop.
 static void va_ra_walk_continue(int sockfd)
 {
 	static unsigned va_index = 0, ra_index = 0;
@@ -877,8 +780,8 @@ static void va_ra_walk_continue(int sockfd)
 				if (current_ts - re->last_recv > config.reconnect_timeo) {
 					if (re->refs == 0) {
                         // Indeed I think when re->refs is zero the client_fd should already be closed.
-                        // if ( re->is_tcp && re->client_fd >= 0 )
-                        //    close_tcp_client(re);
+                        if ( re->is_tcp && re->client_fd >= 0 )
+                           close_tcp_client(re);
 						ra_entry_release(re);
 					}
 				} else if (current_ts - re->last_xmit > config.keepalive_timeo) {
@@ -896,9 +799,8 @@ static void va_ra_walk_continue(int sockfd)
         list_for_each_entry_safe(re, __re, &ra_entries_accepted_only, list) {
 
             if ( current_ts - re->last_recv > config.reconnect_timeo ) {
-                // close_tcp_client(re);
-		        // ra_entry_release_accepted_only(re);
-                close_and_clear_tcp_entry(re);
+                close_tcp_client(re);
+		        ra_entry_release_accepted_only(re);
             }
             else if ( current_ts - re->last_xmit > config.keepalive_timeo ) {
                 ra_entry_keepalive(re, sockfd);
@@ -1034,27 +936,24 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
     // Receive the wrapped packet (netmsg)
 
     // TCP
-    struct tcp_client * client = NULL;
-
     if ( re != NULL ) {
        
-       // Get the selected connection
-       client = ra_entry_get_tcp_connection_by_fd(re, sockfd);
-       assert(client != NULL);
+       struct ra_entry * entry = re;
+
+       assert(entry->client_fd >= 0 && sockfd == entry->client_fd);
 
        // Read the length of netmsg (32bit BE)
-       if ( client->tcp_msg_len == 0 ) {
+       if ( re->tcp_msg_len == 0 ) {
 
-          int read_result = read_tcp_client_data(sockfd, client->tcp_read_buffer, &(client->tcp_read_buffer_len), 
+          int read_result = read_tcp_client_data(sockfd, entry->tcp_read_buffer, &(entry->tcp_read_buffer_len), 
                                                  sizeof(uint32_t));
 
           // error
           if ( read_result < 0 ) {
 #if DEBUG          
-             fprintf(stderr, "tcp client fd %d closed due to read msg_len error\n", client->client_fd);
+             fprintf(stderr, "tcp client fd %d closed due to read msg_len error\n", entry->client_fd);
 #endif          
-             // close_and_clear_tcp_client(entry);
-             close_entry_tcp_client(re, client);
+             close_and_clear_tcp_client(entry);
              return -1;
           }
 
@@ -1063,21 +962,20 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
              return 0;
 
           // We got netmsg length
-          client->tcp_msg_len = ntohl(*(uint32_t *)client->tcp_read_buffer);
-          client->tcp_read_buffer_len = 0; // reset read len       
+          entry->tcp_msg_len = ntohl(*(uint32_t *)entry->tcp_read_buffer);
+          entry->tcp_read_buffer_len = 0; // reset read len       
        
 #if DEBUG
-          printf("network_receiving: received msg_len %d\n", client->tcp_msg_len);
+          printf("network_receiving: received msg_len %d\n", entry->tcp_msg_len);
 #endif
 
           // Verify tcp_msg_len value
-          if ( client->tcp_msg_len == 0 || client->tcp_msg_len > NM_PI_BUFFER_SIZE ) {
+          if ( entry->tcp_msg_len == 0 || entry->tcp_msg_len > NM_PI_BUFFER_SIZE ) {
 
 #if DEBUG
-          printf("network_receiving: msg_len %u is invalid. A corrupted connection?\n", client->tcp_msg_len);
+          printf("network_receiving: msg_len %u is invalid. A corrupted connection?\n", entry->tcp_msg_len);
 #endif
-             // close_and_clear_tcp_client(entry);
-             close_entry_tcp_client(re, client);
+             close_and_clear_tcp_client(entry);
 
              return -1;
 
@@ -1088,14 +986,13 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
        } // read msg_len
        
        // Read net_msg
-       int read_result = read_tcp_client_data(sockfd, client->tcp_read_buffer, &client->tcp_read_buffer_len, 
-                                              client->tcp_msg_len);
+       int read_result = read_tcp_client_data(sockfd, entry->tcp_read_buffer, &entry->tcp_read_buffer_len, 
+                                              entry->tcp_msg_len);
        if ( read_result < 0 ) {
 #if DEBUG          
-          fprintf(stderr, "tun tcp client fd %d closed due to read net_msg error\n", client->client_fd);
+          fprintf(stderr, "tun tcp client fd %d closed due to read net_msg error\n", entry->client_fd);
 #endif          
-          // close_and_clear_tcp_client(entry);
-          close_entry_tcp_client(re, client);
+          close_and_clear_tcp_client(entry);
           return -1;
        }
 
@@ -1103,15 +1000,15 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
           return 0;
 
        // All read in.
-       memcpy(read_buffer, client->tcp_read_buffer, client->tcp_read_buffer_len);
-       rc = client->tcp_read_buffer_len;
-       client->tcp_read_buffer_len = 0;
-       client->tcp_msg_len = 0;
+       memcpy(read_buffer, entry->tcp_read_buffer, entry->tcp_read_buffer_len);
+       rc = entry->tcp_read_buffer_len;
+       entry->tcp_read_buffer_len = 0;
+       entry->tcp_msg_len = 0;
 
        // set real_peer & real_peer_alen
-       real_peer = re->real_addr;
-       real_peer_alen = re->real_addr.sa.sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
-       client_fd = client->client_fd;
+       real_peer = entry->real_addr;
+       real_peer_alen = entry->real_addr.sa.sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+       client_fd = entry->client_fd;
 
     } 
     // UDP
@@ -1129,18 +1026,14 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 	hexdump(read_buffer, rc);
 #endif
 
-#define PACKET_ERROR_EXIT(re, client) \
+#define PACKET_ERROR_EXIT(re) \
     do { \
        if ( (re) != NULL ) { \
-          close_entry_tcp_connection(re, client); \
+          close_and_clear_tcp_client(re); \
           return -1; \
        } \
        return 0; \
     } while(0)
-
-    // Check received data size. Must > 32-bytes IV head
-    if ( rc <= CRYPTO_MAX_KEY_SIZE )
-       PACKET_ERROR_EXIT(re, client);
 
     // Decrypt payload. encrypted is in read_buffer, plain data is in nmsg, out_data(crypt_buffer) with length out_dlen
 	out_data = crypt_buffer;
@@ -1150,7 +1043,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 
     // Check data length. If TCP, invalid data causes connection close.
 	if (out_dlen < MINIVTUN_MSG_BASIC_HLEN)
-       PACKET_ERROR_EXIT(re, client);
+       PACKET_ERROR_EXIT(re);
  
  #if DEBUG
     dump_nmsg(nmsg);
@@ -1158,7 +1051,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 
 	/* Verify password. */
 	if (memcmp(nmsg->hdr.auth_key, config.crypto_key, sizeof(nmsg->hdr.auth_key)) != 0) 
-       PACKET_ERROR_EXIT(re, client);
+       PACKET_ERROR_EXIT(re);
 
 	switch (nmsg->hdr.opcode) {
 
@@ -1167,7 +1060,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
     {
         new_re = ra_get_or_create(&real_peer, re != NULL, client_fd);
         if ( new_re == NULL )
-           PACKET_ERROR_EXIT(re, client);
+           PACKET_ERROR_EXIT(re);
         
         // Release accept only entry once new_re created
         if ( re != NULL && re->accepted_only )
@@ -1208,26 +1101,26 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 			af = AF_INET;
 			/* No packet is shorter than a 20-byte IPv4 header. */
 			if (out_dlen < MINIVTUN_MSG_IPDATA_OFFSET + 20)
-				PACKET_ERROR_EXIT(re, client);
+				PACKET_ERROR_EXIT(re);
             
 		} else if (nmsg->ipdata.proto == htons(ETH_P_IPV6)) {
 			af = AF_INET6;
 			if (out_dlen < MINIVTUN_MSG_IPDATA_OFFSET + 40)
-				PACKET_ERROR_EXIT(re, client);
+				PACKET_ERROR_EXIT(re);
 		} else {
 			fprintf(stderr, "*** Invalid protocol: 0x%x.\n", ntohs(nmsg->ipdata.proto));
-			PACKET_ERROR_EXIT(re, client);
+			PACKET_ERROR_EXIT(re);
 		}
 
 		ip_dlen = ntohs(nmsg->ipdata.ip_dlen);
 		/* Drop incomplete IP packets. */
 		if (out_dlen - MINIVTUN_MSG_IPDATA_OFFSET < ip_dlen) 
-			PACKET_ERROR_EXIT(re, client);
+			PACKET_ERROR_EXIT(re);
 
         // Copy source address  in ip packet to virt_addr.in
 		source_addr_of_ipdata(nmsg->ipdata.data, af, &virt_addr);
 		if ((ce = tun_client_get_or_create(&virt_addr, &real_peer, client_fd)) == NULL)
-			PACKET_ERROR_EXIT(re, client);
+			PACKET_ERROR_EXIT(re);
 
         // Clear accepted only
         if ( re != NULL && re->accepted_only )
@@ -1258,7 +1151,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
     } // case IPDATA
 
     default:
-        PACKET_ERROR_EXIT(re, client);
+        PACKET_ERROR_EXIT(re);
         break;
 
 	} // switch
@@ -1356,12 +1249,8 @@ static int tunnel_receiving(int tunfd, int sockfd)
 			if ((ce = tun_client_try_get(&__virt_addr)) == NULL)
 				return 0;
 
-            // So we got ce of the gateway...
-            assert(ce->ra->tcp_current_conn != NULL);
-
 			/* Finally, create the client entry. Using gateway's real address */
-			if ((ce = tun_client_get_or_create(&virt_addr, &ce->ra->real_addr, 
-                                               ce->ra->is_tcp ? ce->ra->tcp_current_conn->client_fd : -1)) == NULL)
+			if ((ce = tun_client_get_or_create(&virt_addr, &ce->ra->real_addr, ce->ra->is_tcp ? ce->ra->client_fd : -1)) == NULL)
 				return 0;
 		} else {
 			return 0;
@@ -1390,13 +1279,26 @@ static int tunnel_receiving(int tunfd, int sockfd)
 
     if ( ce->ra->is_tcp ) {
 
-        assert(ce->ra->tcp_current_conn != NULL && ce->ra->tcp_current_conn->client_fd >= 0);
+        assert(ce->ra->client_fd >= 0);
+/*
+        uint32_t msg_len = htonl(out_dlen);
+        
+        struct iovec iov[2];
+        iov[0].iov_base = &msg_len;
+        iov[0].iov_len = sizeof(uint32_t);
+        iov[1].iov_base = out_data;
+        iov[1].iov_len = out_dlen;
+        rc = writev(ce->ra->client_fd, iov, sizeof(iov) / sizeof(struct iovec));
+#if DEBUG
+        fprintf(stderr, "write to client tcp fd %d, %zu bytes.\n", ce->ra->client_fd, out_dlen);
+#endif
+*/
        
         // queue_tcp_write_data(ce->ra, &msg_len, sizeof(uint32_t));
         queue_tcp_write_data(ce->ra, out_data, out_dlen);        
 
 #if DEBUG
-        fprintf(stderr, "queue to client tcp fd %d, %zu bytes.\n", ce->ra->tcp_current_conn->client_fd, out_dlen);
+        fprintf(stderr, "queue to client tcp fd %d, %zu bytes.\n", ce->ra->client_fd, out_dlen);
 #endif
 
     }
@@ -1586,23 +1488,15 @@ int run_server(int tunfd, const char *loc_addr_pair)
         {
             struct ra_entry *entry = NULL;
             list_for_each_entry(entry, &ra_entries_accepted_only, list) {
+                FD_SET(entry->client_fd, &rset);
 
-                struct tcp_client * client = NULL;
-                list_for_each_entry(client, &(entry->tcp_connection_list_head), list) {
+                if ( !list_empty(&(entry->tcp_write_list)) )
+                   FD_SET(entry->client_fd, &wset);
 
-                    FD_SET(client->client_fd, &rset);
-                    
-                    // accepted only socket won't check writable
-                    /*
-                    if ( !list_empty(&(client->tcp_write_list)) )
-                       FD_SET(client->client_fd, &wset);
-                    */
-
-                    max_fd = max_of(max_fd, client->client_fd);
+                max_fd = max_of(max_fd, entry->client_fd);
 #if DEBUG            
-                    fprintf(stderr, "Accepted only: add fd %d to set. max fd is %d\n", client->client_fd, max_fd);
+                fprintf(stderr, "Accepted only: add fd %d to set. max fd is %d\n", entry->client_fd, max_fd);
 #endif
-                }
             }
         }
 
@@ -1613,19 +1507,13 @@ int run_server(int tunfd, const char *loc_addr_pair)
             struct ra_entry *re;
 
             list_for_each_entry (re, chain, list) {
-
-                if ( re->is_tcp ) {
-
-                   struct tcp_client * client = NULL;
-                   list_for_each_entry(client, &(re->tcp_connection_list_head), list) {
-                       assert(client->client_fd >= 0);
-                       FD_SET(client->client_fd, &rset);
-                       if ( !list_empty(&(client->tcp_write_list)) )                   
-                          FD_SET(client->client_fd, &wset);
-                       max_fd = max_of(max_fd, client->client_fd);
-                   }
+                if (re->is_tcp && re->client_fd >= 0) {
+                   FD_SET(re->client_fd, &rset);
+                   if ( !list_empty(&(re->tcp_write_list)) )                   
+                      FD_SET(re->client_fd, &wset);
+                   max_fd = max_of(max_fd, re->client_fd);
 #if DEBUG            
-                   fprintf(stderr, "Connected client: add fd %d to set. max fd is %d\n", client->client_fd, max_fd);
+            fprintf(stderr, "Connected client: add fd %d to set. max fd is %d\n", re->client_fd, max_fd);
 #endif
                 }
             }
@@ -1681,43 +1569,35 @@ int run_server(int tunfd, const char *loc_addr_pair)
                 struct ra_entry *re, *temp;
 
                 list_for_each_entry_safe (re, temp, chain, list) {
-
-                    if (re->is_tcp ) {
-
-                       struct tcp_client * client = NULL, *client2 = NULL;
-
-                       list_for_each_entry_safe(client, client2, &(re->tcp_connection_list_head), list) {
-
-                           if ( re->refs > 0 && FD_ISSET(client->client_fd, &rset) ) {
+                    if (re->is_tcp && re->client_fd >= 0) {
+                       if ( re->refs > 0 && FD_ISSET(re->client_fd, &rset) ) {
 #if DEBUG
-                              fprintf(stderr, "connected client fd %d ready to read\n", client->client_fd);
+                          fprintf(stderr, "connected client fd %d ready to read\n", re->client_fd);
 #endif                    
-                              int client_fd = client->client_fd;
-                              rc = network_receiving(tunfd, client_fd, re);
-                              if ( rc < 0 ) {
+                          int client_fd = re->client_fd;
+                          rc = network_receiving(tunfd, client_fd, re);
+                          if ( rc < 0 ) {
 #if DEBUG
-                                 fprintf(stderr, "connected client fd %d network receiving failed. Clear\n", client_fd);
+                             fprintf(stderr, "connected client fd %d network receiving failed. Clear\n", client_fd);
 #endif                    
-                                 continue;
-                              }
+                             continue;
+                          }
+                       }
 
-                           } // Read ready
-
-                           // writable
-                           if ( re->refs > 0 && FD_ISSET(client->client_fd, &wset) ) {
-                              int client_fd = client->client_fd;
-                              rc = write_queued_tcp_data_nonblocking(client_fd, client);
-                              if ( rc < 0 ) {
+                       // writable
+                       if ( re->refs > 0 && FD_ISSET(re->client_fd, &wset) ) {
+                          int client_fd = re->client_fd;
+                          rc = write_queued_tcp_data_nonblocking(client_fd, re);
+                          if ( rc < 0 ) {
 #if DEBUG
-                                 fprintf(stderr, "connected client fd %d network wrting failed.\n", client_fd);
+                             fprintf(stderr, "connected client fd %d network wrting failed.\n", client_fd);
 #endif                    
-                                 // Write failed. Should close the connection
-                                 close_and_clear_tcp_client(re);                             
-                                 continue;
-                              }
-                           } // Write ready
-                        } // tcp_connections
-                    } // is_tcp
+                             // Write failed. Should close the connection
+                             close_and_clear_tcp_client(re);                             
+                             continue;
+                          }
+                       }
+                    }
                 } // list
 
             } // all real addresses in ra_set
@@ -1726,55 +1606,41 @@ int run_server(int tunfd, const char *loc_addr_pair)
             struct ra_entry *entry, *temp;
             list_for_each_entry_safe(entry, temp, &ra_entries_accepted_only, list) {
 
-                 if ( entry->refs > 0 ) {
-                 
-                    struct tcp_client * tcp_conn = NULL, * temp = NULL;
-
-                    list_for_each_entry_safe(tcp_conn, temp, &(entry->tcp_connection_list_head), list) {
-
-                        assert(tcp_conn->client_fd >= 0);
-
-                        if ( FD_ISSET(tcp_conn->client_fd, &rset) ) {
+                 if ( entry->refs > 0 && FD_ISSET(entry->client_fd, &rset) ) {
 #if DEBUG
-                           fprintf(stderr, "accepted client fd %d ready to read\n", tcp_conn->client_fd);
+                    fprintf(stderr, "accepted client fd %d ready to read\n", entry->client_fd);
+                    int client_fd = entry->client_fd;
 #endif                    
-                           rc = network_receiving(tunfd, tcp_conn->client_fd, entry); 
-                           if ( rc < 0 ) {
+                    rc = network_receiving(tunfd, entry->client_fd, entry); 
+                    if ( rc < 0 ) {
 #if DEBUG
-                              fprintf(stderr, "accepted client fd %d network receiving failed.\n", client_fd);
+                       fprintf(stderr, "accepted client fd %d network receiving failed.\n", client_fd);
 #endif                    
-                              continue;
-                           }
+                       continue;
+                    }
 
-                           // If rc == 0, the entry should already be removed from accept-only list and be released. (A new 
-                           // tun_client then would be created, also in network_receiving.)
-                           // So we cannot fall through to writing check below, as the entry is already releasef.
-                           continue;
+                    // If rc == 0, the entry should already be removed from accept-only list and be released. (A new 
+                    // tun_client then would be created, also in network_receiving.)
+                    // So we cannot fall through to writing check below, as the entry is already be release.
+                    continue;
+                 }
 
-                        } // Readable
-
-/* No writable requirement in accepted only sockets 
-                        // Writable
-                        if ( FD_ISSET(tcp_conn->client))
-                        if ( tcp_conn != NULL ) {
-                           int client_fd = tcp_conn->client_fd;
-                           rc = write_queued_tcp_data_nonblocking(client_fd, entry);
-                       if ( rc < 0 ) {
+                 // Writable
+                 if ( entry->refs > 0 && FD_ISSET(entry->client_fd, &wset) ) {
+                    int client_fd = entry->client_fd;
+                    rc = write_queued_tcp_data_nonblocking(client_fd, entry);
+                    if ( rc < 0 ) {
 #if DEBUG
-                          fprintf(stderr, "accepted client fd %d writing failed.\n", client_fd);
+                        fprintf(stderr, "accepted client fd %d writing failed.\n", client_fd);
 #endif                    
-                          // Write failed. Should close the connection
-                          close_entry_tcp_client(entry, client);                             
-                          continue;
-                       }
-
-                    } // Writable
-*/                     
-                    } // list of tcp_connections
-
-                 } // if entry->refs > 0
+                       // Write failed. Should close the connection
+                       close_and_clear_tcp_client(entry);                             
+                       continue;
+                    }
+                 }
 
             } // all accepted only
+
 
         } // if select() > 0
 
