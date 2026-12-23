@@ -8,6 +8,7 @@
 #define __MINIVTUN_H
 
 #include "library.h"
+#include "link_stats.h"
 
 #include <assert.h>
 #include <net/if.h>
@@ -47,9 +48,12 @@ enum {
 
 // NOTE: A 32 bytes (potential) IV will be prepend to encrypted minivtun_msg on the wire.
 struct minivtun_msg {
+
 	struct {
 		__u8 opcode;
-		__u8 rsv[3];
+        union {
+		      __u8 rsv[15];    
+        };
 		__u8 auth_key[16];
 	}  __attribute__((packed)) hdr;
 
@@ -59,9 +63,11 @@ struct minivtun_msg {
 			__be16 ip_dlen; /* Total length of IP/IPv6 data */ 
 			char data[NM_PI_BUFFER_SIZE];
 		} __attribute__((packed)) ipdata;
+
 		struct {
 			struct in_addr loc_tun_in;
 			struct in6_addr loc_tun_in6;
+			struct link_report report; /* For measuring the packet loss, see link_stats.h */
 		} __attribute__((packed)) keepalive;
 	};
 } __attribute__((packed));
@@ -116,6 +122,10 @@ static inline void dump_nmsg(struct minivtun_msg * nmsg)
 	   inet_ntop(AF_INET6, &(nmsg->keepalive.loc_tun_in6), in6_addr_string, 256);
 	   
 	   printf("nmsg.keepalive: in %s, in6: %s\n", in_addr_string, in6_addr_string);
+	   printf("nmsg.keepalive.report: epoch 0x%x, tx %u, echo epoch 0x%x, echo tx %u, echo rx %u\n",
+	          ntohl(nmsg->keepalive.report.epoch), ntohl(nmsg->keepalive.report.tx_count),
+	          ntohl(nmsg->keepalive.report.echo_epoch), ntohl(nmsg->keepalive.report.echo_tx),
+	          ntohl(nmsg->keepalive.report.echo_rx));
 
 	}
 
@@ -139,6 +149,13 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 
 void _tunnel_data_handler(void * data_buffer, size_t data_len, uint16_t proto, void * out_data, 
                           size_t out_buffer_len, size_t * out_dlen);
+
+// Large enough for an encrypted keepalive packet, IV included. The out_msg passed to _keepalive_make()
+// must have this size at least.
+#define KEEPALIVE_BUFFER_SIZE  (128)
+_Static_assert(CRYPTO_MAX_KEY_SIZE + (MINIVTUN_MSG_BASIC_HLEN + sizeof(((struct minivtun_msg *)0)->keepalive) + 
+               CRYPTO_MAX_BLOCK_SIZE - 1) / CRYPTO_MAX_BLOCK_SIZE * CRYPTO_MAX_BLOCK_SIZE <= KEEPALIVE_BUFFER_SIZE, 
+               "KEEPALIVE_BUFFER_SIZE is too small");
 
 void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_data_len);
 

@@ -114,6 +114,7 @@ struct ra_entry {
 	struct sockaddr_inx real_addr; // The real address of the client
 	time_t last_recv; // Also used this field to store accepted time in accepted only list.
 	time_t last_xmit; // Also set to the accepted time in accepted only list.
+    struct link_stats link_stats; // UDP only. avg_loss in it is the loss from the server to this client.
     int refs; // Maintains the reference count of current usage. ra_get_or_create will increase it and ra_put_no_free will decrease it
 
     // TCP transport only
@@ -263,6 +264,7 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
     re->accepted_only = false;
     re->client_fd = client_fd;
     re->is_tcp = is_tcp;
+    link_stats_reset(&(re->link_stats));
     re->tcp_read_buffer_len = 0;
     re->tcp_msg_len = 0;
 
@@ -684,7 +686,7 @@ static void clear_tcp_write_list(struct ra_entry * entry)
  */
 static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
 {
-	char in_data[128], crypt_buffer[128];
+	char in_data[KEEPALIVE_BUFFER_SIZE - CRYPTO_MAX_KEY_SIZE], crypt_buffer[KEEPALIVE_BUFFER_SIZE];
 	struct minivtun_msg *nmsg = (struct minivtun_msg *)in_data;
 	void *out_msg;
 	size_t out_len;
@@ -696,9 +698,14 @@ static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
 	nmsg->keepalive.loc_tun_in = config.local_tun_in;
 	nmsg->keepalive.loc_tun_in6 = config.local_tun_in6;
 
+	memset(&nmsg->keepalive.report, 0x0, sizeof(nmsg->keepalive.report));
+	if ( !re->is_tcp )
+		link_stats_make_report(&(re->link_stats), &nmsg->keepalive.report, current_ts);
+
 	out_msg = crypt_buffer;
 	size_t keepalive_len = MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive);
-	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, in_data, 128, keepalive_len, out_msg, 128, &out_len);
+	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, in_data, sizeof(in_data), keepalive_len, 
+                    out_msg, sizeof(crypt_buffer), &out_len);
 
     // Failed?
     if ( out_len == 0 )
@@ -784,7 +791,8 @@ static void va_ra_walk_continue(int sockfd)
                            close_tcp_client(re);
 						ra_entry_release(re);
 					}
-				} else if (current_ts - re->last_xmit > config.keepalive_timeo) {
+				} else if (current_ts - re->last_xmit > config.keepalive_timeo ||
+						   (!re->is_tcp && link_stats_report_due(&(re->link_stats), current_ts))) {
 					ra_entry_keepalive(re, sockfd);
 				}
 				ra_count++;
@@ -1067,11 +1075,23 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
            ra_entry_release_accepted_only(re);
 
 		new_re->last_recv = current_ts;
+		if ( !new_re->is_tcp )
+			link_stats_received(&(new_re->link_stats), false);
 		ra_put_no_free(new_re);
 
         // Invalid? Ignore it. the new_re would be recycled later.
 		if (out_dlen < MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive)) 
            break;
+
+        // Packet loss report
+        if ( !new_re->is_tcp && link_stats_on_report(&(new_re->link_stats), &nmsg->keepalive.report) ) {
+            char s_real_addr[INET6_ADDRSTRLEN + 1] = { 0 };
+            inet_ntop(real_peer.sa.sa_family, addr_of_sockaddr(&real_peer), s_real_addr, sizeof(s_real_addr));
+            printf("Packet loss to client [%s:%u]: %d.%d%%, average %d.%d%%\n", 
+                   s_real_addr, ntohs(port_of_sockaddr(&real_peer)),
+                   new_re->link_stats.last_loss / 10, new_re->link_stats.last_loss % 10,
+                   new_re->link_stats.avg_loss / 10, new_re->link_stats.avg_loss % 10);
+        }
         
         // Construct tun_client assigned to the new_re
         struct in_addr inaddr = nmsg->keepalive.loc_tun_in;
@@ -1129,6 +1149,8 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
         // Set new tun_client
 		ce->last_recv = current_ts;
 		ce->ra->last_recv = current_ts;
+		if ( !ce->ra->is_tcp )
+			link_stats_received(&(ce->ra->link_stats), true);
 
         // tun required plain data
 		set_pi_with_ether_proto(&pi, ntohs(nmsg->ipdata.proto));
@@ -1306,6 +1328,8 @@ static int tunnel_receiving(int tunfd, int sockfd)
 	    ssize_t send_size = sendto(sockfd, out_data, out_dlen, 0,
 		    		(struct sockaddr *)&ce->ra->real_addr,
 			    	sizeof_sockaddr(&ce->ra->real_addr));
+
+        link_stats_data_sent(&(ce->ra->link_stats));
 
         if ( send_size < 0 ) {
 #if DEBUG

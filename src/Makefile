@@ -10,7 +10,7 @@ endif
 
 CC ?= gcc
 CFLAGS += -Wall -I/opt/local/include 
-HEADERS = minivtun.h library.h list.h jhash.h
+HEADERS = minivtun.h library.h link_stats.h list.h jhash.h
 LDFLAGS += -L/opt/local/lib -lcrypto
 
 ifneq ($(DEBUG),)

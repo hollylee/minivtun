@@ -34,6 +34,9 @@ static time_t last_recv = 0, /*last_keepalive = 0,*/ current_ts = 0;
 static time_t last_keepalive = 0;
 #endif
 
+// UDP only. avg_loss in it is the loss from the client to the server.
+static struct link_stats link_stats;
+
 // This would be called by both network_receiving() and NE codes 
 struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buffer_len, size_t data_len, 
                                             void * out_buffer, size_t out_buffer_len, struct tun_pi * ppi)
@@ -65,9 +68,18 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 
 	last_recv = current_ts;
 
+	if ( !config.use_tcp )
+		link_stats_received(&link_stats, nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA);
+
 	switch (nmsg->hdr.opcode) {
 
 	case MINIVTUN_MSG_KEEPALIVE:
+		if ( !config.use_tcp && out_dlen >= MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive) &&
+		     link_stats_on_report(&link_stats, &nmsg->keepalive.report) ) {
+			printf("Packet loss to server: %d.%d%%, average %d.%d%%\n",
+			       link_stats.last_loss / 10, link_stats.last_loss % 10,
+			       link_stats.avg_loss / 10, link_stats.avg_loss % 10);
+		}
 		return nmsg;
 
 	case MINIVTUN_MSG_IPDATA:
@@ -363,7 +375,7 @@ static int network_receiving(int tunfd, int sockfd)
 
 #if DEBUG
     if ( nmsg == 0 )
-	   printf("nmsg is NULL or keepalive\n");
+	   printf("nmsg is NULL\n");
 	else
 	   dump_nmsg(nmsg);
 #endif	
@@ -380,6 +392,8 @@ static int network_receiving(int tunfd, int sockfd)
         // Ignore the return value of writev. It is OK.
 	}
 
+    // Keepalive packet ignored.
+    
 	return 0;
 //	out_data = crypt_buffer;
 //	out_dlen = (size_t)rc;
@@ -459,6 +473,10 @@ void _tunnel_data_handler(void * data_buffer, size_t data_len, uint16_t proto, v
 	size_t in_data_len = MINIVTUN_MSG_IPDATA_OFFSET + data_len;
 	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, &nmsg, sizeof(nmsg), 
                     in_data_len, out_data, out_buffer_len, out_dlen);
+
+	// The caller is going to send it.
+	if ( !config.use_tcp )
+		link_stats_data_sent(&link_stats);
 }
 
 
@@ -598,7 +616,7 @@ static int tunnel_receiving(int tunfd, int sockfd)
 
 void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_len)
 {
-	char in_data[64]; //, crypt_buffer[64];
+	char in_data[KEEPALIVE_BUFFER_SIZE - CRYPTO_MAX_KEY_SIZE]; //, crypt_buffer[64];
 	struct minivtun_msg *nmsg = (struct minivtun_msg *)in_data;
 
 	nmsg->hdr.opcode = MINIVTUN_MSG_KEEPALIVE;
@@ -607,10 +625,17 @@ void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_len)
 	nmsg->keepalive.loc_tun_in = config.local_tun_in;
 	nmsg->keepalive.loc_tun_in6 = config.local_tun_in6;
 
+	memset(&nmsg->keepalive.report, 0x0, sizeof(nmsg->keepalive.report));
+	if ( !config.use_tcp ) {
+		if ( link_stats.epoch == 0 )
+			link_stats_reset(&link_stats);
+		link_stats_make_report(&link_stats, &nmsg->keepalive.report, current_ts);
+	}
+
 	// out_msg = crypt_buffer;
 	size_t in_data_len = MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive);
 	// local_to_netmsg(nmsg, &out_msg, &out_len);
-	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, in_data, 64, in_data_len, 
+	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, in_data, sizeof(in_data), in_data_len, 
                     out_msg, out_buffer_len, out_len);
 }
 
@@ -621,7 +646,7 @@ void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_len)
 static int peer_keepalive(int sockfd)
 {
 	// char in_data[64], crypt_buffer[64];
-	char crypt_buffer[128];
+	char crypt_buffer[KEEPALIVE_BUFFER_SIZE];
 	// struct minivtun_msg *nmsg = (struct minivtun_msg *)in_data;
 	void *out_msg;
 	size_t out_len;
@@ -637,7 +662,7 @@ static int peer_keepalive(int sockfd)
 	// out_len = MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive);
 	// local_to_netmsg(nmsg, &out_msg, &out_len);
 
-    _keepalive_make(out_msg, 128, &out_len);
+    _keepalive_make(out_msg, sizeof(crypt_buffer), &out_len);
 
     if ( out_len == 0 ) {
 #if DEBUG
@@ -773,6 +798,9 @@ int _reconnect(int sockfd, const char * peer_addr_pair, struct sockaddr_inx * pe
 
 	last_keepalive = 0;
 	last_recv = current_ts;
+
+	// The server sees a new address, so it starts with new counters, too.
+	link_stats_reset(&link_stats);
 
 	inet_ntop(peer_addr->sa.sa_family, addr_of_sockaddr(peer_addr), s_peer_addr,
 					  sizeof(s_peer_addr));
@@ -959,8 +987,9 @@ int run_client(int tunfd, const char *peer_addr_pair)
 		if (last_keepalive > current_ts)
 			last_keepalive = current_ts;
 
-		/* Packet transmission timed out, send keep-alive packet. */
-		if (current_ts - last_keepalive > config.keepalive_timeo) {
+		/* Packet transmission timed out, or packet loss report is due. Send keep-alive packet. */
+		if (current_ts - last_keepalive > config.keepalive_timeo ||
+			(!config.use_tcp && link_stats_report_due(&link_stats, current_ts))) {
 			if (sockfd >= 0) {                
 				peer_keepalive(sockfd);
             }
