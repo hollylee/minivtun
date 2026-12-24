@@ -34,7 +34,7 @@ static time_t last_recv = 0, /*last_keepalive = 0,*/ current_ts = 0;
 static time_t last_keepalive = 0;
 #endif
 
-// UDP only. avg_loss in it is the loss from the client to the server.
+// UDP only. 'out' in it is the loss from the client to the server, 'in' is the reverse.
 static struct link_stats link_stats;
 
 // This would be called by both network_receiving() and NE codes 
@@ -76,9 +76,10 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 	case MINIVTUN_MSG_KEEPALIVE:
 		if ( !config.use_tcp && out_dlen >= MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive) &&
 		     link_stats_on_report(&link_stats, &nmsg->keepalive.report) ) {
-			printf("Packet loss to server: %d.%d%%, average %d.%d%%\n",
-			       link_stats.last_loss / 10, link_stats.last_loss % 10,
-			       link_stats.avg_loss / 10, link_stats.avg_loss % 10);
+			char s_out[40], s_in[40];
+			printf("Packet loss to server: %s, from server: %s\n",
+			       loss_meter_str(&link_stats.out, s_out, sizeof(s_out)),
+			       loss_meter_str(&link_stats.in, s_in, sizeof(s_in)));
 		}
 		return nmsg;
 

@@ -114,7 +114,7 @@ struct ra_entry {
 	struct sockaddr_inx real_addr; // The real address of the client
 	time_t last_recv; // Also used this field to store accepted time in accepted only list.
 	time_t last_xmit; // Also set to the accepted time in accepted only list.
-    struct link_stats link_stats; // UDP only. avg_loss in it is the loss from the server to this client.
+    struct link_stats link_stats; // UDP only. 'out' in it is the loss from the server to this client, 'in' is the reverse.
     int refs; // Maintains the reference count of current usage. ra_get_or_create will increase it and ra_put_no_free will decrease it
 
     // TCP transport only
@@ -1085,12 +1085,12 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 
         // Packet loss report
         if ( !new_re->is_tcp && link_stats_on_report(&(new_re->link_stats), &nmsg->keepalive.report) ) {
-            char s_real_addr[INET6_ADDRSTRLEN + 1] = { 0 };
+            char s_real_addr[INET6_ADDRSTRLEN + 1] = { 0 }, s_out[40], s_in[40];
             inet_ntop(real_peer.sa.sa_family, addr_of_sockaddr(&real_peer), s_real_addr, sizeof(s_real_addr));
-            printf("Packet loss to client [%s:%u]: %d.%d%%, average %d.%d%%\n", 
+            printf("Packet loss to client [%s:%u]: %s, from client: %s\n",
                    s_real_addr, ntohs(port_of_sockaddr(&real_peer)),
-                   new_re->link_stats.last_loss / 10, new_re->link_stats.last_loss % 10,
-                   new_re->link_stats.avg_loss / 10, new_re->link_stats.avg_loss % 10);
+                   loss_meter_str(&(new_re->link_stats.out), s_out, sizeof(s_out)),
+                   loss_meter_str(&(new_re->link_stats.in), s_in, sizeof(s_in)));
         }
         
         // Construct tun_client assigned to the new_re

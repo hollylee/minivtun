@@ -7,10 +7,12 @@
  *
  *     { sender's tx_count, my rx_count at this moment }
  *
- * and echoes it in its own next report. The sender then compares two echoed
- * pairs to get the loss of its own sending direction. As both numbers of a pair
- * are taken at the same moment, packets in flight don't count as lost. As the
- * counters are cumulative, a lost keepalive packet only delays the result.
+ * and echoes it in its own next report. Two such pairs give the loss between
+ * them, so each side knows both directions: the snapshots it takes are for its
+ * receiving direction, the echoed ones are for its sending direction. As both
+ * numbers of a pair are taken at the same moment, packets in flight don't count
+ * as lost. As the counters are cumulative, a lost keepalive packet only delays
+ * the result.
  *
  * TCP hides the packet loss, so the report is all zero (epoch == 0) there.
  */
@@ -19,6 +21,7 @@
 #define __LINK_STATS_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -41,6 +44,18 @@ struct link_report {
 	__be32 echo_rx;     /* and the sender's received count when that report arrived */
 } __attribute__((packed));
 
+/* Loss of one direction */
+struct loss_meter {
+	/* The { sent, received } pair that the current sample starts from. */
+	bool has_base;
+	uint32_t base_tx;
+	uint32_t base_rx;
+
+	/* In 1/1000. -1: unknown yet */
+	int last;           /* The latest sample */
+	int avg;            /* Smoothed */
+};
+
 struct link_stats {
 	uint32_t epoch;     /* Changes each time the counters are reset. Never 0 once initialized */
 	uint32_t tx_count;  /* Datagrams handed to the socket. A local send failure counts as a loss */
@@ -51,14 +66,8 @@ struct link_stats {
 	uint32_t peer_tx;
 	uint32_t peer_rx;
 
-	/* The echoed pair that the current loss sample starts from. */
-	bool has_base;
-	uint32_t base_tx;
-	uint32_t base_rx;
-
-	/* Loss of my sending direction, in 1/1000. -1: unknown yet */
-	int last_loss;      /* The latest sample */
-	int avg_loss;       /* Smoothed */
+	struct loss_meter out;  /* From me to the peer */
+	struct loss_meter in;   /* From the peer to me */
 
 	bool has_traffic;   /* Data sent or received since my last report */
 	time_t last_report;
@@ -74,7 +83,8 @@ static inline void link_stats_reset(struct link_stats *ls)
 
 	memset(ls, 0x0, sizeof(*ls));
 	ls->epoch = epoch ? epoch : 1;
-	ls->last_loss = ls->avg_loss = -1;
+	ls->out.last = ls->out.avg = -1;
+	ls->in.last = ls->in.avg = -1;
 }
 
 /* Call it for each data datagram handed to the socket. */
@@ -113,17 +123,42 @@ static inline void link_stats_make_report(struct link_stats *ls, struct link_rep
 	r->echo_rx = htonl(ls->peer_rx);
 }
 
+/* Feed a new { sent, received } pair. Return true if it completes a sample. */
+static inline bool loss_meter_update(struct loss_meter *m, uint32_t tx, uint32_t rx)
+{
+	uint32_t dtx, drx;
+
+	if (!m->has_base) {
+		m->base_tx = tx;
+		m->base_rx = rx;
+		m->has_base = true;
+		return false;
+	}
+
+	dtx = tx - m->base_tx;
+	drx = rx - m->base_rx;
+	if (dtx < LINK_STATS_MIN_SAMPLE)
+		return false;
+
+	/* Reordering around the snapshots may make drx slightly larger than dtx. */
+	m->last = drx < dtx ? (int)((uint64_t)(dtx - drx) * 1000 / dtx) : 0;
+	m->avg = m->avg < 0 ? m->last : (m->avg + m->last) / 2;
+
+	m->base_tx = tx;
+	m->base_rx = rx;
+	return true;
+}
+
 /**
  * Handle a report from the peer. link_stats_received() must have been called
  * for the packet carrying it.
  *
- * Return true if there is a new loss sample.
+ * Return true if there is a new loss sample in either direction.
  */
 static inline bool link_stats_on_report(struct link_stats *ls, const struct link_report *r)
 {
 	uint32_t epoch = ntohl(r->epoch), tx = ntohl(r->tx_count);
-	uint32_t echo_tx = ntohl(r->echo_tx), echo_rx = ntohl(r->echo_rx);
-	uint32_t dtx, drx;
+	bool updated;
 
 	if (epoch == 0)
 		return false;
@@ -131,7 +166,8 @@ static inline bool link_stats_on_report(struct link_stats *ls, const struct link
 	if (epoch != ls->peer_epoch) {
 		/* The peer's counters were reset, including the one it echoes. */
 		ls->peer_epoch = epoch;
-		ls->has_base = false;
+		ls->out.has_base = false;
+		ls->in.has_base = false;
 	} else if ((int32_t)(tx - ls->peer_tx) <= 0) {
 		/* Duplicated, or older than the one we already have. */
 		return false;
@@ -139,30 +175,33 @@ static inline bool link_stats_on_report(struct link_stats *ls, const struct link
 
 	ls->peer_tx = tx;
 	ls->peer_rx = ls->rx_count;
+	updated = loss_meter_update(&ls->in, ls->peer_tx, ls->peer_rx);
 
-	/* The echo is not for my current counters. */
-	if (ntohl(r->echo_epoch) != ls->epoch)
-		return false;
+	/* Otherwise the echo is not for my current counters. */
+	if (ntohl(r->echo_epoch) == ls->epoch)
+		updated |= loss_meter_update(&ls->out, ntohl(r->echo_tx), ntohl(r->echo_rx));
 
-	if (!ls->has_base) {
-		ls->base_tx = echo_tx;
-		ls->base_rx = echo_rx;
-		ls->has_base = true;
-		return false;
-	}
+	return updated;
+}
 
-	dtx = echo_tx - ls->base_tx;
-	drx = echo_rx - ls->base_rx;
-	if (dtx < LINK_STATS_MIN_SAMPLE)
-		return false;
+/**
+ * The larger average loss of the two directions, in 1/1000. A direction which
+ * is still unknown is ignored. Return -1 if both are.
+ */
+static inline int link_stats_max_loss(const struct link_stats *ls)
+{
+	return ls->out.avg > ls->in.avg ? ls->out.avg : ls->in.avg;
+}
 
-	/* Reordering around the snapshots may make drx slightly larger than dtx. */
-	ls->last_loss = drx < dtx ? (int)((uint64_t)(dtx - drx) * 1000 / dtx) : 0;
-	ls->avg_loss = ls->avg_loss < 0 ? ls->last_loss : (ls->avg_loss + ls->last_loss) / 2;
-
-	ls->base_tx = echo_tx;
-	ls->base_rx = echo_rx;
-	return true;
+/* For printing, for example "15.2% (average 14.7%)". Return buf. */
+static inline const char *loss_meter_str(const struct loss_meter *m, char *buf, size_t size)
+{
+	if (m->avg < 0)
+		snprintf(buf, size, "unknown");
+	else
+		snprintf(buf, size, "%d.%d%% (average %d.%d%%)",
+			 m->last / 10, m->last % 10, m->avg / 10, m->avg % 10);
+	return buf;
 }
 
 #endif /* __LINK_STATS_H */
