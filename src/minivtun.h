@@ -162,6 +162,21 @@ void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_data_le
 void set_config_params(const char * crypto_key, const struct in_addr * local_tun_ip,
                        const struct in6_addr * local_tun_ip6, bool use_tcp);
 
+// Get a copy of the client's current packet loss statistics. In @param stats, 'out' is the loss from the client
+// to the server and 'in' is the reverse, both in 1/1000 and -1 if unknown yet. link_stats_max_loss() and 
+// loss_meter_str() in link_stats.h can be used on it.
+//
+// Return false if there are no statistics: TCP is used, or no keepalive packet has been made yet. All the losses 
+// in @param stats are -1 then.
+//
+// NOTICE: There is no lock inside. Call it in the same thread or queue as _network_data_handler(), 
+// _tunnel_data_handler() and _keepalive_make().
+bool get_link_stats(struct link_stats * stats);
+
+// Forget the client's packet loss statistics. set_config_params() calls it, since they belong to the previous 
+// connection. Same NOTICE as above.
+void clear_link_stats(void);
+
 
 #endif /* __MINIVTUN_H */
 

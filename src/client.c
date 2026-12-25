@@ -37,6 +37,27 @@ static time_t last_keepalive = 0;
 // UDP only. 'out' in it is the loss from the client to the server, 'in' is the reverse.
 static struct link_stats link_stats;
 
+// See minivtun.h
+bool get_link_stats(struct link_stats * stats)
+{
+	if ( config.use_tcp || link_stats.epoch == 0 ) {
+		memset(stats, 0x0, sizeof(*stats));
+		stats->out.last = stats->out.avg = -1;
+		stats->in.last = stats->in.avg = -1;
+		return false;
+	}
+
+	*stats = link_stats;
+	return true;
+}
+
+// See minivtun.h
+void clear_link_stats(void)
+{
+	// epoch is 0 now, so _keepalive_make() would start new counters.
+	memset(&link_stats, 0x0, sizeof(link_stats));
+}
+
 // This would be called by both network_receiving() and NE codes 
 struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buffer_len, size_t data_len, 
                                             void * out_buffer, size_t out_buffer_len, struct tun_pi * ppi)

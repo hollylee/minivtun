@@ -493,6 +493,9 @@ void set_config_params(const char * crypto_key, const struct in_addr * local_tun
      config.use_tcp = use_tcp;
      config.local_tun_in = *local_tun_ip;
      config.local_tun_in6 = *local_tun_ip6;
+
+     // The app may start a new tunnel in the same process
+     clear_link_stats();
 }
 
 #endif // __APPLE_NETWORK_EXTENSION__
