@@ -399,7 +399,7 @@ static int network_receiving(int tunfd, int sockfd)
     if ( nmsg == 0 )
 	   printf("nmsg is NULL\n");
 	else
-	   dump_nmsg(nmsg);
+	   dump_nmsg(nmsg, rc);
 #endif	
 
     if ( nmsg != 0 && nmsg->hdr.opcode != MINIVTUN_MSG_KEEPALIVE ) {

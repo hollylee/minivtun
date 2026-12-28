@@ -1054,7 +1054,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
        PACKET_ERROR_EXIT(re);
  
  #if DEBUG
-    dump_nmsg(nmsg);
+    dump_nmsg(nmsg, out_dlen);
  #endif
 
 	/* Verify password. */
@@ -1296,7 +1296,7 @@ static int tunnel_receiving(int tunfd, int sockfd)
                     in_data_len, out_data, NM_PI_BUFFER_SIZE, &out_dlen);
 
 #if DEBUG
-    dump_nmsg(&nmsg);
+    dump_nmsg(&nmsg, out_dlen);
 #endif	
 
     if ( ce->ra->is_tcp ) {

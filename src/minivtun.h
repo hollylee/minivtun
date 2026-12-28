@@ -66,10 +66,11 @@ struct minivtun_msg {
 
 		struct {
 			struct in_addr loc_tun_in;
-			struct in6_addr loc_tun_in6;
+			struct in6_addr loc_tun_in6;    
 			struct link_report report; /* For measuring the packet loss, see link_stats.h */
 		} __attribute__((packed)) keepalive;
 	};
+
 } __attribute__((packed));
 
 #define MINIVTUN_MSG_BASIC_HLEN  (sizeof(((struct minivtun_msg *)0)->hdr))
@@ -100,20 +101,34 @@ int run_server(int tunfd, const char *loc_addr_pair);
 int vt_route_add(struct in_addr *network, unsigned prefix, struct in_addr *gateway);
 
 #if DEBUG
-static inline void dump_nmsg(struct minivtun_msg * nmsg)
+static inline void dump_nmsg(struct minivtun_msg * nmsg, size_t nmsg_len)
 {
 	int i;
 
-	printf("nmsg.hdr: opcode = 0x%x(%s), rsv = 0x%x, 0x%x, 0x%x, auth_key = ", 
-	       nmsg->hdr.opcode, 
+    // Check length
+    if ( nmsg_len < sizeof(nmsg->hdr) ) {
+        printf("Invalid: nmsg_len %zu < sizeof header %zu\n", nmsg_len, sizeof(nmsg->hdr));
+        return;
+    } 
+
+	printf("nmsg_len = %zu. nmsg.hdr: opcode = 0x%x(%s), rsv = 0x%x, 0x%x, 0x%x, auth_key = ", 
+	       nmsg_len, nmsg->hdr.opcode, 
 		   nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA ? "IPDATA" : (nmsg->hdr.opcode == MINIVTUN_MSG_KEEPALIVE ? "Keepalive" : "Unknown"), 
 		   nmsg->hdr.rsv[0], nmsg->hdr.rsv[1], nmsg->hdr.rsv[2]);
 
-	for ( i = 0; i < 16; i++ )
+	for ( i = 0; i < sizeof(nmsg->hdr.auth_key); i++ )
 	    printf("0x%02x, ", nmsg->hdr.auth_key[i]);
 	printf("\n");
 
+    nmsg_len -= sizeof(nmsg->hdr);
+
     if ( nmsg->hdr.opcode == MINIVTUN_MSG_KEEPALIVE ) {
+
+       // Check length again
+       if ( nmsg_len < sizeof(nmsg->keepalive) ) {
+          printf("Invalid. keepalive packet but len %zu < sizeof(keepalive)\n", nmsg_len);
+          return;
+       }
 
 	   char in_addr_string[256];
 	   char in6_addr_string[256];
@@ -130,6 +145,18 @@ static inline void dump_nmsg(struct minivtun_msg * nmsg)
 	}
 
 	if ( nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA ) {
+
+       // Check length
+       if ( nmsg_len < MINIVTUN_MSG_IPDATA_OFFSET ) {
+          printf("Invalid. Only %zu left for ipdata fields\n", nmsg_len);
+          return;
+       }
+
+       // Check ip_dlen
+       if ( ntohs(nmsg->ipdata.ip_dlen) > nmsg_len - MINIVTUN_MSG_IPDATA_OFFSET ) {
+          printf("Invalid: ip_dlen is %u but only %zu left\n", ntohs(nmsg->ipdata.ip_dlen), nmsg_len - 32);
+          return;
+       }
 
 	   printf("nmsg.ipdata: proto = 0x%x(0x%x), ip_dlen = %d(%d), data = ", 
 	          nmsg->ipdata.proto, ntohs(nmsg->ipdata.proto), nmsg->ipdata.ip_dlen, ntohs(nmsg->ipdata.ip_dlen));

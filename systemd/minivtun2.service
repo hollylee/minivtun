@@ -1,0 +1,45 @@
+# minivtun2 VPN server
+#
+# Install (needs ifconfig, from the net-tools package):
+#   cp minivtun2.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now minivtun2
+#
+# Create /etc/minivtun2.conf first, readable by root only (chmod 600), with:
+#   LISTEN=0.0.0.0:5556
+#   TUNNEL_ADDR=10.2.2.1/24
+#   PASSWORD='your password'
+#   # Optional, for example: -A fd00::1/64 -m 1300 -v 192.168.1.0/24=10.2.2.100
+#   OPTIONS=
+#
+# Don't put -d in OPTIONS. systemd needs the server to stay in foreground.
+
+[Unit]
+Description=minivtun2 VPN server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/minivtun2.conf
+
+# An empty password would turn the encryption off silently.
+ExecStartPre=/bin/sh -c 'if [ -z "$PASSWORD" ]; then echo "PASSWORD is not set in /etc/minivtun2.conf" >&2; exit 1; fi'
+
+# stdbuf makes each log line show up in the journal immediately. It is replaced by minivtun2 once started.
+ExecStart=/usr/bin/stdbuf -oL /usr/local/bin/minivtun2 -l ${LISTEN} -a ${TUNNEL_ADDR} -e ${PASSWORD} $OPTIONS
+
+# Not on-failure: the server exits with 0 even if it can't start.
+Restart=always
+RestartSec=5
+
+# The server creates a tun device and sets net.ipv4.ip_forward, so don't add PrivateDevices= or
+# ProtectKernelTunables= here.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=full
+#ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
