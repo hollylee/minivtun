@@ -1184,7 +1184,7 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 
 } // network_receiving
 
-// When sth. readable from tun interface.
+// When sth. readable from tun interface.（IP packet read from tun then write to the tunnel)
 static int tunnel_receiving(int tunfd, int sockfd)
 {
 	char read_buffer[NM_PI_BUFFER_SIZE], crypt_buffer[NM_PI_BUFFER_SIZE];
@@ -1210,8 +1210,12 @@ static int tunnel_receiving(int tunfd, int sockfd)
 	hexdump(read_buffer, read_size);
 #endif
 
-	if ((size_t)read_size < sizeof(struct tun_pi))
+	if ((size_t)read_size < sizeof(struct tun_pi)) {
+#if DEBUG
+        fprintf(stderr, "tunnel_receiving: Read too few size from tun fd %d: %zd\n", tunfd, read_size);
+#endif        
 		return -1;
+    }
 
 	// osx_af_to_ether(&pi->proto);
 
@@ -1261,19 +1265,25 @@ static int tunnel_receiving(int tunfd, int sockfd)
 			struct tun_addr __virt_addr;
 
 			/* Lookup the gateway virtual address first. */
-			if ((gw = vt_route_lookup(&virt_addr.in)) == NULL)
+			if ((gw = vt_route_lookup(&virt_addr.in)) == NULL) {
+                fprintf(stderr, "tunnel_receiving: vt_route_lookup addr 0x%0x returned NULL.", virt_addr.in.s_addr);
 				return 0;
+            }
 
 			/* Then get the gateway client entry. */
 			memset(&__virt_addr, 0x0, sizeof(__virt_addr));
 			__virt_addr.af = AF_INET;
 			__virt_addr.in = *gw;
-			if ((ce = tun_client_try_get(&__virt_addr)) == NULL)
+			if ((ce = tun_client_try_get(&__virt_addr)) == NULL) {
+                fprintf(stderr, "tunnel_receiving: tun_client_try_get addr 0x%x returned NULL\n", __virt_addr.in.s_addr);                
 				return 0;
+            }
 
 			/* Finally, create the client entry. Using gateway's real address */
-			if ((ce = tun_client_get_or_create(&virt_addr, &ce->ra->real_addr, ce->ra->is_tcp ? ce->ra->client_fd : -1)) == NULL)
+ 			if ((ce = tun_client_get_or_create(&virt_addr, &ce->ra->real_addr, ce->ra->is_tcp ? ce->ra->client_fd : -1)) == NULL) {
+                fprintf(stderr, "tunnel_receiving: tun_clieny_get_or_client addr 0x%x returned NULL\n", virt_addr.in.s_addr);
 				return 0;
+            }
 		} else {
 			return 0;
 		}
@@ -1296,6 +1306,7 @@ static int tunnel_receiving(int tunfd, int sockfd)
                     in_data_len, out_data, NM_PI_BUFFER_SIZE, &out_dlen);
 
 #if DEBUG
+    printf("tunnel_receiving: Turn to nmsg: out size %zu\n", out_dlen);
     dump_nmsg(&nmsg, out_dlen);
 #endif	
 
@@ -1325,6 +1336,11 @@ static int tunnel_receiving(int tunfd, int sockfd)
 
     }
     else {
+
+#if DEBUG
+        printf("Send to client: udp size %zu\n", out_dlen);
+        hexdump(out_data, out_dlen);
+#endif        
 	    ssize_t send_size = sendto(sockfd, out_data, out_dlen, 0,
 		    		(struct sockaddr *)&ce->ra->real_addr,
 			    	sizeof_sockaddr(&ce->ra->real_addr));

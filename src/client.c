@@ -386,7 +386,8 @@ static int network_receiving(int tunfd, int sockfd)
 
 #if DEBUG	
     printf("network receiving: Read %d bytes from network\n", rc);
-    hexdump(read_buffer, rc);
+    if ( rc > 0 )
+       hexdump(read_buffer, rc);
 #endif
 
 	if (rc <= 0)

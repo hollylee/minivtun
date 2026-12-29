@@ -120,13 +120,11 @@ static inline void dump_nmsg(struct minivtun_msg * nmsg, size_t nmsg_len)
 	    printf("0x%02x, ", nmsg->hdr.auth_key[i]);
 	printf("\n");
 
-    nmsg_len -= sizeof(nmsg->hdr);
-
     if ( nmsg->hdr.opcode == MINIVTUN_MSG_KEEPALIVE ) {
 
        // Check length again
-       if ( nmsg_len < sizeof(nmsg->keepalive) ) {
-          printf("Invalid. keepalive packet but len %zu < sizeof(keepalive)\n", nmsg_len);
+       if ( nmsg_len < MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive) ) {
+          printf("Invalid. keepalive packet but len %zu < hdr + sizeof(keepalive)\n", nmsg_len);
           return;
        }
 
@@ -154,7 +152,7 @@ static inline void dump_nmsg(struct minivtun_msg * nmsg, size_t nmsg_len)
 
        // Check ip_dlen
        if ( ntohs(nmsg->ipdata.ip_dlen) > nmsg_len - MINIVTUN_MSG_IPDATA_OFFSET ) {
-          printf("Invalid: ip_dlen is %u but only %zu left\n", ntohs(nmsg->ipdata.ip_dlen), nmsg_len - 32);
+          printf("Invalid: ip_dlen is %u but only %zu left\n", ntohs(nmsg->ipdata.ip_dlen), nmsg_len - MINIVTUN_MSG_IPDATA_OFFSET);
           return;
        }
 
