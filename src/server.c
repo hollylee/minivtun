@@ -1578,8 +1578,8 @@ int run_server(int tunfd, const char *loc_addr_pair)
             // The udp socket to clients
 			if (FD_ISSET(sockfd, &rset)) {
 				rc = network_receiving(tunfd, sockfd, NULL);
-                if ( rc < 0 )
-                   continue;
+                // if ( rc < 0 )
+                //    continue;
 			}
 
             // tun fd. The socket to receive outside packets
