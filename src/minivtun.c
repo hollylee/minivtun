@@ -37,8 +37,46 @@ struct minivtun_config config = {
 	.send_all_traffic = false,
 	.bind_to_addr = "",
 	.bind_if = "",
-    .use_tcp = false                 // Use UDP by default
+    .use_tcp = false,                // Use UDP by default
+    .fec_mode = FEC_MODE_OFF
 };
+
+// See minivtun.h
+void fec_parity_to_netmsg(const struct fec_parity * parity, void * out, size_t out_buffer_len, size_t * out_data_len)
+{
+	struct minivtun_msg nmsg;
+
+	nmsg.hdr.opcode = MINIVTUN_MSG_FEC_PARITY;
+	memset(nmsg.hdr.rsv, 0x0, sizeof(nmsg.hdr.rsv));
+	nmsg.hdr.fec = parity->hdr;
+	memcpy(nmsg.hdr.auth_key, config.crypto_key, sizeof(nmsg.hdr.auth_key));
+	memcpy(nmsg.parity, parity->symbol, parity->len);
+
+	local_to_netmsg(enabled_encryption(), config.crypto_key, config.crypto_type, &nmsg, sizeof(nmsg), 
+	                MINIVTUN_MSG_BASIC_HLEN + parity->len, out, out_buffer_len, out_data_len);
+}
+
+// See minivtun.h
+size_t fec_check_rebuilt(const void * symbol, size_t symbol_len)
+{
+	uint16_t fields[2]; // proto and ip_dlen
+	size_t ip_dlen, min_len;
+
+	if ( symbol_len < sizeof(fields) )
+		return 0;
+
+	memcpy(fields, symbol, sizeof(fields));
+	ip_dlen = ntohs(fields[1]);
+
+	if ( fields[0] == htons(ETH_P_IP) )
+		min_len = 20;
+	else if ( fields[0] == htons(ETH_P_IPV6) )
+		min_len = 40;
+	else
+		return 0;
+
+	return ip_dlen >= min_len && ip_dlen <= symbol_len - sizeof(fields) ? ip_dlen : 0;
+}
 
 #if !defined( __APPLE_NETWORK_EXTENSION__ ) && !defined( __ANDROID_VPN_SERVICE__ )
 
@@ -67,6 +105,7 @@ static struct option long_opts[] = {
 	{ "send-all-traffic", no_argument, 0, 'f' },
 	{ "bind-to-addr", required_argument, 0, 'b' },
     { "use-tcp", no_argument, 0, 'T' },
+    { "fec", required_argument, 0, 'F' },
 	{ 0, 0, 0, 0, },
 };
 
@@ -95,8 +134,10 @@ static void print_help(int argc, char *argv[])
 	printf("  -w, --wait-dns                      wait for DNS resolve ready after service started.\n");
 	printf("  -d, --daemon                        run as daemon process\n");
 	printf("  -f, --send-all-traffic              send all traffic through the tunnel\n");
-	printf("  -b, --bind-to-addr <addr>           bind to specified address. If omitted, would be bound to the address with the first default route.");
-	printf("  -T, --use-tcp                       Use tcp transport instead of udp. (client only. server will ignore it.)");
+	printf("  -b, --bind-to-addr <addr>           bind to specified address. If omitted, would be bound to the address with the first default route.\n");
+	printf("  -T, --use-tcp                       Use tcp transport instead of udp. (client only. server will ignore it.)\n");
+	printf("  -F, --fec <off|auto|on>             protect the packets we send with parity packets (UDP only). auto: only if\n");
+	printf("                                      the packet loss is high. It adds 30%% or more traffic. default: off\n");
 	printf("  -h, --help                          print this help\n");
 	printf("Supported encryption types:\n");
 	printf("  ");
@@ -254,7 +295,7 @@ int main(int argc, char *argv[])
 	char cmd[256];
 	int tunfd, opt;
 
-	while ((opt = getopt_long(argc, argv, "r:l:R:a:A:m:k:n:p:e:t:v:b:dwhfT",
+	while ((opt = getopt_long(argc, argv, "r:l:R:a:A:m:k:n:p:e:t:v:b:F:dwhfT",
 			long_opts, NULL)) != -1) {
 
 		switch (opt) {
@@ -312,6 +353,18 @@ int main(int argc, char *argv[])
 			break;
         case 'T':
             config.use_tcp = true;
+            break;
+        case 'F':
+            if ( strcmp(optarg, "off") == 0 )
+               config.fec_mode = FEC_MODE_OFF;
+            else if ( strcmp(optarg, "auto") == 0 )
+               config.fec_mode = FEC_MODE_AUTO;
+            else if ( strcmp(optarg, "on") == 0 )
+               config.fec_mode = FEC_MODE_ON;
+            else {
+               fprintf(stderr, "*** Invalid FEC mode '%s'. It should be off, auto or on.\n", optarg);
+               exit(1);
+            }
             break;
 		case 'b':
 			strncpy(config.bind_to_addr, optarg, sizeof(config.bind_to_addr) - 1);

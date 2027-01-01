@@ -9,6 +9,7 @@
 
 #include "library.h"
 #include "link_stats.h"
+#include "fec.h"
 
 #include <assert.h>
 #include <net/if.h>
@@ -36,12 +37,16 @@ struct minivtun_config {
 
     // v2: using tcp instead of udp
     bool use_tcp;
+
+    // UDP only. Whether to protect the packets we send with FEC. See fec.h
+    enum fec_mode fec_mode;
 };
 
 enum {
 	MINIVTUN_MSG_KEEPALIVE,
 	MINIVTUN_MSG_IPDATA,
 	MINIVTUN_MSG_DISCONNECT,
+	MINIVTUN_MSG_FEC_PARITY, /* Never sent to a peer which hasn't announced FEC_F_CAPABLE */
 };
 
 #define NM_PI_BUFFER_SIZE  ((1024 * 8) + CRYPTO_MAX_KEY_SIZE)
@@ -53,6 +58,7 @@ struct minivtun_msg {
 		__u8 opcode;
         union {
 		      __u8 rsv[15];    
+		      struct fec_hdr fec; /* UDP only */
         };
 		__u8 auth_key[16];
 	}  __attribute__((packed)) hdr;
@@ -69,12 +75,28 @@ struct minivtun_msg {
 			struct in6_addr loc_tun_in6;    
 			struct link_report report; /* For measuring the packet loss, see link_stats.h */
 		} __attribute__((packed)) keepalive;
+
+		/* FEC parity of the ipdata part of several messages, padding excluded */
+		char parity[FEC_MAX_SYMBOL];
 	};
 
 } __attribute__((packed));
 
 #define MINIVTUN_MSG_BASIC_HLEN  (sizeof(((struct minivtun_msg *)0)->hdr))
 #define MINIVTUN_MSG_IPDATA_OFFSET  (offsetof(struct minivtun_msg, ipdata.data))
+
+// The part of an IPDATA message protected by FEC: proto, ip_dlen and the IP packet
+#define MINIVTUN_MSG_SYMBOL_LEN(ip_dlen)  (MINIVTUN_MSG_IPDATA_OFFSET - MINIVTUN_MSG_BASIC_HLEN + (ip_dlen))
+
+_Static_assert(MINIVTUN_MSG_BASIC_HLEN == 32, "Unexpected header size");
+_Static_assert(CRYPTO_MAX_KEY_SIZE + MINIVTUN_MSG_BASIC_HLEN + FEC_MAX_SYMBOL <= NM_PI_BUFFER_SIZE, 
+               "FEC_MAX_SYMBOL is too large");
+
+// Make a parity message. The returned @param out_data_len is 0 if failed.
+void fec_parity_to_netmsg(const struct fec_parity * parity, void * out, size_t out_buffer_len, size_t * out_data_len);
+
+// Check a rebuilt ipdata part, which @param symbol points to. Return the length of the IP packet in it, 0 if invalid.
+size_t fec_check_rebuilt(const void * symbol, size_t symbol_len);
 
 #define enabled_encryption()  (config.crypto_passwd[0])
 
@@ -113,7 +135,8 @@ static inline void dump_nmsg(struct minivtun_msg * nmsg, size_t nmsg_len)
 
 	printf("nmsg_len = %zu. nmsg.hdr: opcode = 0x%x(%s), rsv = 0x%x, 0x%x, 0x%x, auth_key = ", 
 	       nmsg_len, nmsg->hdr.opcode, 
-		   nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA ? "IPDATA" : (nmsg->hdr.opcode == MINIVTUN_MSG_KEEPALIVE ? "Keepalive" : "Unknown"), 
+		   nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA ? "IPDATA" : (nmsg->hdr.opcode == MINIVTUN_MSG_KEEPALIVE ? "Keepalive" : 
+		   (nmsg->hdr.opcode == MINIVTUN_MSG_FEC_PARITY ? "FEC parity" : "Unknown")), 
 		   nmsg->hdr.rsv[0], nmsg->hdr.rsv[1], nmsg->hdr.rsv[2]);
 
 	for ( i = 0; i < sizeof(nmsg->hdr.auth_key); i++ )
@@ -198,9 +221,35 @@ void set_config_params(const char * crypto_key, const struct in_addr * local_tun
 // _tunnel_data_handler() and _keepalive_make().
 bool get_link_stats(struct link_stats * stats);
 
-// Forget the client's packet loss statistics. set_config_params() calls it, since they belong to the previous 
-// connection. Same NOTICE as above.
+// Forget the client's packet loss statistics and FEC state. set_config_params() calls it, since they belong to the 
+// previous connection. Same NOTICE as above.
 void clear_link_stats(void);
+
+// FEC for external clients like Apple extensions, UDP only. Nothing changes for an app which doesn't call 
+// enable_client_fec(): the server isn't told that the client is able to decode FEC, so it never sends parity.
+//
+// An app which calls it, before the first _keepalive_make(), has to:
+//
+// 1. After EACH _network_data_handler(), even if it returned NULL, call _network_next_rebuilt() until it returns
+//    NULL, and write the packets to the tunnel like the ones from _network_data_handler(). (NULL is normal with FEC: 
+//    parity packets and late duplicates have nothing to deliver.)
+//
+// 2. After sending the output of _tunnel_data_handler(), call _tunnel_next_parity() until it returns false, and send
+//    each output to the server. Then, if _tunnel_parity_timeout() isn't negative, do the same again after that many 
+//    milliseconds.
+//
+// The enabled state is kept by clear_link_stats() and set_config_params(). Same NOTICE as get_link_stats().
+//
+// @param mode. For the packets sent by the client. The server decides on its own for its packets.
+void enable_client_fec(enum fec_mode mode);
+
+// Get the next rebuilt packet. @param out_buffer must have NM_PI_BUFFER_SIZE bytes at least.
+struct minivtun_msg * _network_next_rebuilt(void * out_buffer, size_t out_buffer_len, struct tun_pi * ppi);
+
+// Get the next encrypted parity packet. @param out_data must have NM_PI_BUFFER_SIZE bytes at least.
+bool _tunnel_next_parity(void * out_data, size_t out_buffer_len, size_t * out_dlen);
+
+int _tunnel_parity_timeout(void);
 
 
 #endif /* __MINIVTUN_H */

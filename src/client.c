@@ -37,13 +37,24 @@ static time_t last_keepalive = 0;
 // UDP only. 'out' in it is the loss from the client to the server, 'in' is the reverse.
 static struct link_stats link_stats;
 
+// FEC state of the connection to the server. UDP only.
+static struct fec_link fec_link;
+
+// Whether to tell the server that we are able to decode FEC. An external client has to call enable_client_fec() first, 
+// since it must be prepared to take the rebuilt packets.
+#if !defined(__APPLE_NETWORK_EXTENSION__) && !defined(__ANDROID_VPN_SERVICE__)
+static bool fec_capable = true;
+#else
+static bool fec_capable = false;
+#endif
+
 // See minivtun.h
 bool get_link_stats(struct link_stats * stats)
 {
 	if ( config.use_tcp || link_stats.epoch == 0 ) {
 		memset(stats, 0x0, sizeof(*stats));
-		stats->out.last = stats->out.avg = -1;
-		stats->in.last = stats->in.avg = -1;
+		stats->out.last = stats->out.prev = stats->out.avg = -1;
+		stats->in.last = stats->in.prev = stats->in.avg = -1;
 		return false;
 	}
 
@@ -56,6 +67,60 @@ void clear_link_stats(void)
 {
 	// epoch is 0 now, so _keepalive_make() would start new counters.
 	memset(&link_stats, 0x0, sizeof(link_stats));
+	fec_link_reset(&fec_link);
+}
+
+// See minivtun.h
+void enable_client_fec(enum fec_mode mode)
+{
+	fec_capable = true;
+	config.fec_mode = mode;
+}
+
+// See minivtun.h
+struct minivtun_msg * _network_next_rebuilt(void * out_buffer, size_t out_buffer_len, struct tun_pi * ppi)
+{
+	struct minivtun_msg * nmsg = out_buffer;
+	const void * symbol;
+	size_t symbol_len;
+
+	while ( (symbol = fec_next_rebuilt(&fec_link, &symbol_len)) != NULL ) {
+
+		size_t ip_dlen = fec_check_rebuilt(symbol, symbol_len);
+		if ( ip_dlen == 0 || MINIVTUN_MSG_IPDATA_OFFSET + ip_dlen > out_buffer_len )
+			continue;
+
+		memset(&nmsg->hdr, 0x0, sizeof(nmsg->hdr));
+		nmsg->hdr.opcode = MINIVTUN_MSG_IPDATA;
+		memcpy(&nmsg->ipdata, symbol, MINIVTUN_MSG_SYMBOL_LEN(ip_dlen));
+		set_pi_with_ether_proto(ppi, ntohs(nmsg->ipdata.proto));
+		return nmsg;
+	}
+
+	return NULL;
+}
+
+// See minivtun.h
+bool _tunnel_next_parity(void * out_data, size_t out_buffer_len, size_t * out_dlen)
+{
+	struct fec_parity parity;
+
+	while ( !config.use_tcp && fec_next_parity(&fec_link, fec_now_ms(), &parity) ) {
+		fec_parity_to_netmsg(&parity, out_data, out_buffer_len, out_dlen);
+		if ( *out_dlen > 0 ) {
+			// The caller is going to send it.
+			link_stats_data_sent(&link_stats);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+// See minivtun.h
+int _tunnel_parity_timeout(void)
+{
+	return config.use_tcp ? -1 : fec_send_timeout(&fec_link, fec_now_ms());
 }
 
 // This would be called by both network_receiving() and NE codes 
@@ -90,19 +155,34 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 	last_recv = current_ts;
 
 	if ( !config.use_tcp )
-		link_stats_received(&link_stats, nmsg->hdr.opcode == MINIVTUN_MSG_IPDATA);
+		link_stats_received(&link_stats, nmsg->hdr.opcode != MINIVTUN_MSG_KEEPALIVE);
 
 	switch (nmsg->hdr.opcode) {
 
 	case MINIVTUN_MSG_KEEPALIVE:
-		if ( !config.use_tcp && out_dlen >= MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive) &&
-		     link_stats_on_report(&link_stats, &nmsg->keepalive.report) ) {
-			char s_out[40], s_in[40];
-			printf("Packet loss to server: %s, from server: %s\n",
-			       loss_meter_str(&link_stats.out, s_out, sizeof(s_out)),
-			       loss_meter_str(&link_stats.in, s_in, sizeof(s_in)));
+		if ( !config.use_tcp && out_dlen >= MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive) ) {
+
+			if ( link_stats_on_report(&link_stats, &nmsg->keepalive.report) ) {
+				char s_out[40], s_in[40];
+				printf("Packet loss to server: %s, from server: %s\n",
+				       loss_meter_str(&link_stats.out, s_out, sizeof(s_out)),
+				       loss_meter_str(&link_stats.in, s_in, sizeof(s_in)));
+				if ( fec_link.dec != NULL )
+					printf("FEC from server: %u packets rebuilt, %u lost\n", fec_link.rebuilt, fec_link.lost);
+			}
+
+			if ( fec_link_update(&fec_link, config.fec_mode, nmsg->hdr.fec.flags, &link_stats, fec_now_ms()) ) {
+				char s_fec[80];
+				printf("FEC to server: %s\n", fec_link_str(&fec_link, &link_stats, s_fec, sizeof(s_fec)));
+			}
 		}
 		return nmsg;
+
+	case MINIVTUN_MSG_FEC_PARITY:
+		// The rebuilt packets are fetched by _network_next_rebuilt()
+		if ( !config.use_tcp )
+			fec_recv_parity(&fec_link, &nmsg->hdr.fec, nmsg->parity, out_dlen - MINIVTUN_MSG_BASIC_HLEN, fec_now_ms());
+		return 0;
 
 	case MINIVTUN_MSG_IPDATA:
 		if (nmsg->ipdata.proto == htons(ETH_P_IP)) {
@@ -122,6 +202,10 @@ struct minivtun_msg * _network_data_handler(char * data_buffer, size_t data_buff
 		if (out_dlen - MINIVTUN_MSG_IPDATA_OFFSET < ip_dlen)
 			return 0;
 
+		/* Drop it if it is late and already rebuilt by FEC. */
+		if ( !config.use_tcp && 
+		     !fec_recv_data(&fec_link, &nmsg->hdr.fec, &nmsg->ipdata, MINIVTUN_MSG_SYMBOL_LEN(ip_dlen), fec_now_ms()) )
+			return 0;
 
 		// pi.flags = 0;
 		// pi.proto = nmsg->ipdata.proto;
@@ -415,6 +499,15 @@ static int network_receiving(int tunfd, int sockfd)
         // Ignore the return value of writev. It is OK.
 	}
 
+    // Packets rebuilt by FEC, thanks to the one just received
+    while ( !config.use_tcp && (nmsg = _network_next_rebuilt(crypt_buffer, sizeof(crypt_buffer), &pi)) != NULL ) {
+        iov[0].iov_base = &pi;
+        iov[0].iov_len = sizeof(pi);
+        iov[1].iov_base = (char *)nmsg + MINIVTUN_MSG_IPDATA_OFFSET;
+        iov[1].iov_len = ntohs(nmsg->ipdata.ip_dlen);
+        (void)writev(tunfd, iov, 2);
+    }
+
     // Keepalive packet ignored.
     
 	return 0;
@@ -486,6 +579,10 @@ void _tunnel_data_handler(void * data_buffer, size_t data_len, uint16_t proto, v
 	nmsg.ipdata.proto = htons(proto); // htons(get_ether_proto_from_pi(pi)); // pi->proto;
 	nmsg.ipdata.ip_dlen = htons(data_len); // htons(ip_dlen);
 	memcpy(nmsg.ipdata.data, data_buffer, data_len);
+
+	if ( !config.use_tcp )
+		fec_send_data(&fec_link, &link_stats, &nmsg.ipdata, MINIVTUN_MSG_SYMBOL_LEN(data_len), fec_now_ms(), &nmsg.hdr.fec);
+
 	// nmsg.ipdata.ip_dlen = htons(ip_dlen);
 	// memcpy(nmsg.ipdata.data, pi + 1, ip_dlen);
 
@@ -653,6 +750,8 @@ void _keepalive_make(void * out_msg, size_t out_buffer_len, size_t * out_len)
 		if ( link_stats.epoch == 0 )
 			link_stats_reset(&link_stats);
 		link_stats_make_report(&link_stats, &nmsg->keepalive.report, current_ts);
+		if ( fec_capable )
+			nmsg->hdr.fec.flags = FEC_F_CAPABLE;
 	}
 
 	// out_msg = crypt_buffer;
@@ -726,6 +825,21 @@ static int peer_keepalive(int sockfd)
 	}
 
 	return rc;
+}
+
+// Send the FEC parity packets which are due. UDP only.
+//
+// Return the milliseconds until the next call, -1 if there is nothing to wait for.
+static int send_parity(int sockfd)
+{
+	char crypt_buffer[NM_PI_BUFFER_SIZE];
+	size_t out_len;
+
+	// Failures are ignored, like the ones of data packets.
+	while ( _tunnel_next_parity(crypt_buffer, sizeof(crypt_buffer), &out_len) )
+		(void)send(sockfd, crypt_buffer, out_len, 0);
+
+	return _tunnel_parity_timeout();
 }
 
 // This function would be called each time that we need to re-establish virtual connecion
@@ -824,6 +938,7 @@ int _reconnect(int sockfd, const char * peer_addr_pair, struct sockaddr_inx * pe
 
 	// The server sees a new address, so it starts with new counters, too.
 	link_stats_reset(&link_stats);
+	fec_link_reset(&fec_link);
 
 	inet_ntop(peer_addr->sa.sa_family, addr_of_sockaddr(peer_addr), s_peer_addr,
 					  sizeof(s_peer_addr));
@@ -992,6 +1107,15 @@ int run_client(int tunfd, const char *peer_addr_pair)
 
 		timeo.tv_sec = 2;
 		timeo.tv_usec = 0;
+
+		// Send the parity packets, and don't sleep longer than the current FEC block may stay open.
+		if ( sockfd >= 0 && !config.use_tcp ) {
+			int parity_timeout = send_parity(sockfd);
+			if ( parity_timeout >= 0 ) {
+				timeo.tv_sec = 0;
+				timeo.tv_usec = parity_timeout * 1000;
+			}
+		}
 
 		rc = select((tunfd > sockfd ? tunfd : sockfd) + 1, &rset, &wset, NULL, &timeo);
 

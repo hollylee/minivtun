@@ -53,7 +53,10 @@ struct loss_meter {
 
 	/* In 1/1000. -1: unknown yet */
 	int last;           /* The latest sample */
+	int prev;           /* The one before it */
 	int avg;            /* Smoothed */
+
+	uint32_t samples;   /* Number of samples so far */
 };
 
 struct link_stats {
@@ -83,8 +86,8 @@ static inline void link_stats_reset(struct link_stats *ls)
 
 	memset(ls, 0x0, sizeof(*ls));
 	ls->epoch = epoch ? epoch : 1;
-	ls->out.last = ls->out.avg = -1;
-	ls->in.last = ls->in.avg = -1;
+	ls->out.last = ls->out.prev = ls->out.avg = -1;
+	ls->in.last = ls->in.prev = ls->in.avg = -1;
 }
 
 /* Call it for each data datagram handed to the socket. */
@@ -141,8 +144,10 @@ static inline bool loss_meter_update(struct loss_meter *m, uint32_t tx, uint32_t
 		return false;
 
 	/* Reordering around the snapshots may make drx slightly larger than dtx. */
+	m->prev = m->last;
 	m->last = drx < dtx ? (int)((uint64_t)(dtx - drx) * 1000 / dtx) : 0;
 	m->avg = m->avg < 0 ? m->last : (m->avg + m->last) / 2;
+	m->samples++;
 
 	m->base_tx = tx;
 	m->base_rx = rx;

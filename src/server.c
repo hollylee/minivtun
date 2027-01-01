@@ -115,6 +115,7 @@ struct ra_entry {
 	time_t last_recv; // Also used this field to store accepted time in accepted only list.
 	time_t last_xmit; // Also set to the accepted time in accepted only list.
     struct link_stats link_stats; // UDP only. 'out' in it is the loss from the server to this client, 'in' is the reverse.
+    struct fec_link fec; // UDP only. FEC state in both directions
     int refs; // Maintains the reference count of current usage. ra_get_or_create will increase it and ra_put_no_free will decrease it
 
     // TCP transport only
@@ -194,6 +195,7 @@ static struct ra_entry * ra_create_accepted_only(const struct sockaddr_inx * sa,
     re->client_fd = client_fd;
     re->tcp_read_buffer_len = 0;
     re->tcp_msg_len = 0;
+    memset(&(re->fec), 0x0, sizeof(re->fec));
     INIT_LIST_HEAD(&(re->tcp_write_list));
 
     // Set to the create time.
@@ -265,6 +267,7 @@ static struct ra_entry *ra_get_or_create(const struct sockaddr_inx *sa, bool is_
     re->client_fd = client_fd;
     re->is_tcp = is_tcp;
     link_stats_reset(&(re->link_stats));
+    memset(&(re->fec), 0x0, sizeof(re->fec));
     re->tcp_read_buffer_len = 0;
     re->tcp_msg_len = 0;
 
@@ -330,6 +333,8 @@ static inline void ra_entry_release(struct ra_entry *re)
 			  s_real_addr, sizeof(s_real_addr));
 	printf("Recycled client [%s:%u]. %s. clients: %u\n", s_real_addr, ntohs(port_of_sockaddr(&re->real_addr)), 
         re->is_tcp ? "tcp" : "udp", ra_set_len);
+
+    fec_link_reset(&(re->fec));
 
     // Clean write list
     while ( !list_empty(&(re->tcp_write_list)) ) {
@@ -699,8 +704,10 @@ static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
 	nmsg->keepalive.loc_tun_in6 = config.local_tun_in6;
 
 	memset(&nmsg->keepalive.report, 0x0, sizeof(nmsg->keepalive.report));
-	if ( !re->is_tcp )
+	if ( !re->is_tcp ) {
 		link_stats_make_report(&(re->link_stats), &nmsg->keepalive.report, current_ts);
+		nmsg->hdr.fec.flags = FEC_F_CAPABLE;
+	}
 
 	out_msg = crypt_buffer;
 	size_t keepalive_len = MINIVTUN_MSG_BASIC_HLEN + sizeof(nmsg->keepalive);
@@ -750,6 +757,31 @@ static int ra_entry_keepalive(struct ra_entry *re, int sockfd)
     }
 
 	return rc;
+}
+
+/**
+ * Send the FEC parity packets for a UDP client which are due.
+ *
+ * Return the milliseconds until the next call, -1 if there is nothing to wait for.
+ */
+static int ra_entry_send_parity(struct ra_entry *re, int sockfd)
+{
+	char crypt_buffer[NM_PI_BUFFER_SIZE];
+	struct fec_parity parity;
+	size_t out_len;
+
+	while ( fec_next_parity(&(re->fec), fec_now_ms(), &parity) ) {
+		fec_parity_to_netmsg(&parity, crypt_buffer, sizeof(crypt_buffer), &out_len);
+		if ( out_len == 0 )
+			continue;
+
+		// Failures are ignored, like the ones of data packets.
+		(void)sendto(sockfd, crypt_buffer, out_len, 0, (struct sockaddr *)&re->real_addr,
+			     sizeof_sockaddr(&re->real_addr));
+		link_stats_data_sent(&(re->link_stats));
+	}
+
+	return fec_send_timeout(&(re->fec), fec_now_ms());
 }
 
 static void va_ra_walk_continue(int sockfd)
@@ -917,6 +949,48 @@ int read_tcp_client_data(int client_fd, uint8_t * buffer, size_t * buffer_offset
     return -1;
 }
 
+// Write the packets rebuilt by FEC to the tunnel. UDP only.
+static void write_rebuilt_packets(int tunfd, struct ra_entry * re)
+{
+    const void * symbol;
+    size_t symbol_len;
+
+    while ( (symbol = fec_next_rebuilt(&(re->fec), &symbol_len)) != NULL ) {
+
+        size_t ip_dlen = fec_check_rebuilt(symbol, symbol_len);
+        if ( ip_dlen == 0 )
+           continue;
+
+        uint16_t proto;
+        memcpy(&proto, symbol, sizeof(proto));
+        proto = ntohs(proto);
+
+        const char * ip_data = (const char *)symbol + MINIVTUN_MSG_SYMBOL_LEN(0);
+
+        // Same as a packet received directly: the client may use other virtual addresses, too.
+        struct tun_addr virt_addr;
+        source_addr_of_ipdata(ip_data, proto == ETH_P_IP ? AF_INET : AF_INET6, &virt_addr);
+
+        struct tun_client * ce = tun_client_get_or_create(&virt_addr, &(re->real_addr), -1);
+        if ( ce == NULL )
+           continue;
+
+        ce->last_recv = current_ts;
+
+        struct tun_pi pi;
+        set_pi_with_ether_proto(&pi, proto);
+
+        struct iovec iov[2];
+        iov[0].iov_base = &pi;
+        iov[0].iov_len = sizeof(pi);
+        iov[1].iov_base = (void *)ip_data;
+        iov[1].iov_len = ip_dlen;
+
+        // If it failed, let's think the packet is lost.
+        (void)writev(tunfd, iov, 2);
+    }
+}
+
 // This handles packet from the client. i.e. It should be a netmsg.
 //
 // re == NULL: udp
@@ -1043,6 +1117,10 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
        return 0; \
     } while(0)
 
+    // At least IV was read.
+    if ( rc <= CRYPTO_MAX_KEY_SIZE )
+       PACKET_ERROR_EXIT(re);
+
     // Decrypt payload. encrypted is in read_buffer, plain data is in nmsg, out_data(crypt_buffer) with length out_dlen
 	out_data = crypt_buffer;
 	// out_dlen = (size_t)rc;
@@ -1091,6 +1169,18 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
                    s_real_addr, ntohs(port_of_sockaddr(&real_peer)),
                    loss_meter_str(&(new_re->link_stats.out), s_out, sizeof(s_out)),
                    loss_meter_str(&(new_re->link_stats.in), s_in, sizeof(s_in)));
+            if ( new_re->fec.dec != NULL )
+               printf("FEC from client [%s:%u]: %u packets rebuilt, %u lost\n",
+                      s_real_addr, ntohs(port_of_sockaddr(&real_peer)), new_re->fec.rebuilt, new_re->fec.lost);
+        }
+
+        // Decide whether to use FEC for the packets to this client
+        if ( !new_re->is_tcp && 
+             fec_link_update(&(new_re->fec), config.fec_mode, nmsg->hdr.fec.flags, &(new_re->link_stats), fec_now_ms()) ) {
+            char s_real_addr[INET6_ADDRSTRLEN + 1] = { 0 }, s_fec[80];
+            inet_ntop(real_peer.sa.sa_family, addr_of_sockaddr(&real_peer), s_real_addr, sizeof(s_real_addr));
+            printf("FEC to client [%s:%u]: %s\n", s_real_addr, ntohs(port_of_sockaddr(&real_peer)),
+                   fec_link_str(&(new_re->fec), &(new_re->link_stats), s_fec, sizeof(s_fec)));
         }
         
         // Construct tun_client assigned to the new_re
@@ -1149,8 +1239,13 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
         // Set new tun_client
 		ce->last_recv = current_ts;
 		ce->ra->last_recv = current_ts;
-		if ( !ce->ra->is_tcp )
+		if ( !ce->ra->is_tcp ) {
 			link_stats_received(&(ce->ra->link_stats), true);
+
+			/* Drop it if it is late and already rebuilt by FEC. */
+			if ( !fec_recv_data(&(ce->ra->fec), &nmsg->hdr.fec, &nmsg->ipdata, MINIVTUN_MSG_SYMBOL_LEN(ip_dlen), fec_now_ms()) )
+				break;
+		}
 
         // tun required plain data
 		set_pi_with_ether_proto(&pi, ntohs(nmsg->ipdata.proto));
@@ -1168,9 +1263,34 @@ static int network_receiving(int tunfd, int sockfd, struct ra_entry * re)
 		hexdump(iov[1].iov_base, iov[1].iov_len);
 #endif
 
+		if ( !ce->ra->is_tcp )
+			write_rebuilt_packets(tunfd, ce->ra);
+
 		break;
 
     } // case IPDATA
+
+    // FEC parity packet
+    case MINIVTUN_MSG_FEC_PARITY:
+    {
+        // UDP only.
+        if ( re != NULL )
+           PACKET_ERROR_EXIT(re);
+
+        new_re = ra_get_or_create(&real_peer, false, -1);
+        if ( new_re == NULL )
+           break;
+
+        new_re->last_recv = current_ts;
+        link_stats_received(&(new_re->link_stats), true);
+
+        fec_recv_parity(&(new_re->fec), &nmsg->hdr.fec, nmsg->parity, out_dlen - MINIVTUN_MSG_BASIC_HLEN, fec_now_ms());
+        write_rebuilt_packets(tunfd, new_re);
+
+        ra_put_no_free(new_re);
+        break;
+
+    } // case FEC_PARITY
 
     default:
         PACKET_ERROR_EXIT(re);
@@ -1298,6 +1418,11 @@ static int tunnel_receiving(int tunfd, int sockfd)
 	nmsg.ipdata.proto = htons(get_ether_proto_from_pi(pi)); // pi->proto;
 	nmsg.ipdata.ip_dlen = htons(ip_dlen);
 	memcpy(nmsg.ipdata.data, pi + 1, ip_dlen);
+
+    // The parity packets are sent in the main loop
+    if ( !ce->ra->is_tcp )
+       fec_send_data(&(ce->ra->fec), &(ce->ra->link_stats), &nmsg.ipdata, MINIVTUN_MSG_SYMBOL_LEN(ip_dlen), 
+                     fec_now_ms(), &nmsg.hdr.fec);
 
 	/* Do encryption. */
 	out_data = crypt_buffer;
@@ -1540,7 +1665,10 @@ int run_server(int tunfd, const char *loc_addr_pair)
             }
         }
 
-        // tcp client connections in ra_hbase
+        timeo.tv_sec = 2;
+        timeo.tv_usec = 0;
+
+        // client connections in ra_hbase
         for ( int i = 0; i < RA_SET_HASH_SIZE; i++ ) {
 
             struct list_head *chain = &ra_set_hbase[i];
@@ -1556,11 +1684,17 @@ int run_server(int tunfd, const char *loc_addr_pair)
             fprintf(stderr, "Connected client: add fd %d to set. max fd is %d\n", re->client_fd, max_fd);
 #endif
                 }
+
+                // Send the parity packets, and don't sleep longer than the client's FEC block may stay open.
+                if ( !re->is_tcp ) {
+                   int parity_timeout = ra_entry_send_parity(re, sockfd);
+                   if ( parity_timeout >= 0 && (timeo.tv_sec > 0 || parity_timeout * 1000 < timeo.tv_usec) ) {
+                      timeo.tv_sec = 0;
+                      timeo.tv_usec = parity_timeout * 1000;
+                   }
+                }
             }
         } // list
-
-		timeo.tv_sec = 2;
-		timeo.tv_usec = 0;
 
 		rc = select(max_fd + 1, &rset, &wset, NULL, &timeo);
 		if ( rc < 0 && errno != EINTR ) {

@@ -1,2 +1,5 @@
 *.o
 src/minivtun
+tests/fec_test
+tests/fec_e2e
+*.dSYM

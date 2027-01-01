@@ -21,6 +21,22 @@ Removed 'des', 'desx', and 'rc4'.
 
 Only in UDP transport. The packet loss rate is included in keepalive packets.
 
+### Repair lost packets with FEC
+
+Only in UDP transport. With `-F auto` or `-F on`, parity packets (Reed-Solomon code) are sent after each block of up to 10 packets. The other side can rebuild lost packets from them without a retransmission.
+
+* `-F off`: the default. Don't send parity packets.
+* `-F auto`: start when the average packet loss is 5% or more and the last two samples are, too. Stop when the average is below 2%. If the loss rises clearly after starting, FEC is stopped for 5 minutes, since the parity packets are probably overloading the link.
+* `-F on`: always.
+
+Each side sets the option for the packets it sends. To protect downloads, set it on the server. Parity packets are only sent to a peer which announces in its keepalive packets that it is able to use them, so versions without FEC still work.
+
+It costs 30% to 60% more traffic, or more if there are only a few packets per second. It repairs random loss. It doesn't help if the packets are lost in long bursts, or because the link is overloaded.
+
+The log shows when FEC is switched on or off, and how many packets were rebuilt or still lost. (Packets which only arrived after their parity are counted as rebuilt, too.)
+
+Run `make -C tests` to test it.
+
 
 ## Install server
 
